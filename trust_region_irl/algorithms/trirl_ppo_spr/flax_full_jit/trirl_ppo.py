@@ -581,6 +581,27 @@ class TRIRL_PPO:
                     corr_reward = self.env_reward_frac * rewards + (1 - self.env_reward_frac) * corr_reward
                     corr_reward_absorbing_state = (1 - self.env_reward_frac) * corr_reward_absorbing_state # the environment pays no reward in the absorbing state
 
+                    # Learned-reward statistics for the logs: the reward PPO trains on (same formula as corr_reward) on this
+                    # rollout's agent states and on the sampled expert states, and on end states (terminated agent
+                    # transitions, the expert's demo ends)
+                    def _ppo_reward(inputs):
+                        return self.entropy_coef * ((1 - self.epsilon) * _get_log_density_ratio(inputs, corrected_reward_state)
+                                                    + self.epsilon * self.beta * _get_log_density_ratio(inputs, discriminator_state))
+                    reward_expert = _ppo_reward((batch_expert_states, batch_expert_actions))
+                    agent_end = terminations.astype(jnp.float32)
+                    expert_end = (batch_expert_absorbing > 0.5).astype(jnp.float32)
+                    reward_expert_end = _ppo_reward((expert_next_states[expert_idx], batch_expert_actions))
+                    reward_metrics = {
+                        "reward/agent_mean": jnp.mean(corr_reward),
+                        "reward/expert_mean": jnp.mean(reward_expert),
+                        "reward/expert_minus_agent": jnp.mean(reward_expert) - jnp.mean(corr_reward),
+                        "reward/agent_std": jnp.std(corr_reward),
+                        "reward/expert_std": jnp.std(reward_expert),
+                        "reward/agent_end_fraction": jnp.mean(agent_end),
+                        "reward/agent_end_mean": jnp.sum(agent_end * corr_reward_absorbing_state) / jnp.maximum(jnp.sum(agent_end), 1.0),
+                        "reward/expert_end_mean": jnp.sum(expert_end * reward_expert_end) / jnp.maximum(jnp.sum(expert_end), 1.0),
+                    }
+
 
                     """ PPO + KL Penalty """
 
@@ -761,7 +782,7 @@ class TRIRL_PPO:
                     corrected_reward_state = discriminator_state.replace(params=new_params)
 
                     # Logging
-                    combined_metrics = {**infos, **disc_optimization_metrics, **ppo_optimization_metrics}
+                    combined_metrics = {**infos, **disc_optimization_metrics, **ppo_optimization_metrics, **reward_metrics}
                     if self.curriculum_success:
                         combined_metrics["env/success_threshold"] = env_state.success_threshold
                     combined_metrics = tree.map_structure(lambda x: jnp.mean(x), combined_metrics)
