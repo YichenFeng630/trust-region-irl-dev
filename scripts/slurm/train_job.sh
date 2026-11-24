@@ -28,4 +28,6 @@ PID=$!
 watch_overflow $PID "$LOG" &
 wait $PID; RC=$?
 grep -q "overflow - please increase" "$LOG" && { echo "run stopped: buffer overflow"; exit 3; }
+# RL-X logs exceptions (e.g. GPU out of memory) instead of raising them, so the process exits 0: fail the job explicitly
+grep -q "Uncaught exception" "$LOG" && { echo "run failed:"; grep -m1 -B2 -A3 "RESOURCE_EXHAUSTED\|Uncaught exception" "$LOG" | head -8; exit 4; }
 echo "exit code $RC"; exit $RC
