@@ -96,6 +96,16 @@ class TRIRL_PPO:
         self.reward_type = config.algorithm.reward_type
         self.num_data_samples = prepare_expert_data(self.data_path)["states"].shape[0]
 
+        # Discriminator replay (default_config): buffer of disc_replay_per_iteration agent states per TRIRL iteration, sized
+        # for all iterations; .get so that checkpoints from before the option load
+        self.disc_replay_frac = float(config.algorithm.get("disc_replay_frac", 0.0))
+        self.disc_replay_per_iteration = int(config.algorithm.get("disc_replay_per_iteration", 1024))
+        if not 0.0 <= self.disc_replay_frac <= 1.0:
+            raise ValueError("disc_replay_frac must be in [0, 1]")
+        if self.disc_replay_frac > 0 and not 0 < self.disc_replay_per_iteration <= self.batch_size:
+            raise ValueError("disc_replay_per_iteration must be in (0, batch size]")
+        self.disc_replay_size = int(self.disc_replay_per_iteration * self.nr_multi_learning_and_eval_save_iterations * self.nr_updates_per_multi_learning_iteration)  # total_timesteps may be a float
+
         # BYOL Specific
         self.pretrain_env_steps = config.algorithm.pretrain_env_steps
         self.nr_pretrain_iterations = int(self.pretrain_env_steps // self.batch_size)  # one iteration = one rollout of nr_envs * nr_steps
@@ -241,6 +251,8 @@ class TRIRL_PPO:
             critic_state = self.critic_state
             discriminator_state = self.discriminator_state
             corrected_reward_state = self.corrected_reward_state
+            # agent states for the discriminator replay (one dummy row when it is off)
+            replay_buffer = jnp.zeros((self.disc_replay_size if self.disc_replay_frac > 0 else 1,) + self.os_shape, dtype=jnp.float32)
 
             """ BYOL Pre-training """
             def pretrain_loss_fn(discriminator_params, state, action_window, next_state_window, weight,
@@ -361,12 +373,12 @@ class TRIRL_PPO:
                 corrected_reward_state = corrected_reward_state.replace(params=pretrain_state.params)
 
             def multi_learning_and_eval_save_iteration(multi_learning_and_eval_save_iteration_carry, multi_learning_iteration_step):
-                policy_state, critic_state, discriminator_state, corrected_reward_state, \
+                policy_state, critic_state, discriminator_state, corrected_reward_state, replay_buffer, \
                 (expert_states, expert_actions, expert_next_states, expert_absorbing, expert_features), \
                 env_state, key = multi_learning_and_eval_save_iteration_carry
 
                 def learning_iteration(learning_iteration_carry, learning_iteration_step):
-                    policy_state, critic_state, discriminator_state, corrected_reward_state, \
+                    policy_state, critic_state, discriminator_state, corrected_reward_state, replay_buffer, \
                     (expert_states, expert_actions, expert_next_states, expert_absorbing, expert_features), \
                     env_state, key = learning_iteration_carry
 
@@ -407,7 +419,9 @@ class TRIRL_PPO:
                     """ Discriminator Update """
 
                     # encoder_switch: 0.0 during warm-up (discriminator loss does not train the encoder), 1.0 afterwards
-                    def trirl_loss_fn(discriminator_params, state, action, expert_state, expert_action, label, expert_label,
+                    # disc_state: agent state of the BCE and gradient-penalty terms (= state unless the replay replaced it);
+                    # state: current-rollout state of the BYOL windows
+                    def trirl_loss_fn(discriminator_params, state, disc_state, action, expert_state, expert_action, label, expert_label,
                                         action_window, next_state_window, weight, absorbing,
                                         expert_action_window, expert_next_state_window, expert_weight, expert_absorbing, encoder_switch):
                         def update_param(w):
@@ -422,7 +436,7 @@ class TRIRL_PPO:
                         disc_params["params"]["online_enc3"] = jax.tree_util.tree_map(update_param, disc_params["params"]["online_enc3"])
 
 
-                        logits = self.discriminator.apply(disc_params, state, action, method=self.discriminator._reward)
+                        logits = self.discriminator.apply(disc_params, disc_state, action, method=self.discriminator._reward)
                         expert_logits = self.discriminator.apply(disc_params, expert_state, expert_action, method=self.discriminator._reward)
 
                         bce_agent = optax.sigmoid_binary_cross_entropy(logits, label).mean()
@@ -431,7 +445,7 @@ class TRIRL_PPO:
                         # Gradient penalty on an interpolated sample between the expert and agent
                         alpha = self.gp_alpha
                         gp_lambda = self.gp_lambda
-                        interpolated_state = alpha * expert_state + (1 - alpha) * state
+                        interpolated_state = alpha * expert_state + (1 - alpha) * disc_state
 
                         grad_state = jax.grad(lambda s: jnp.sum(self.discriminator.apply(disc_params, s, action, method=self.discriminator._reward)))(interpolated_state)
                         grad_norm = jnp.sqrt(jnp.sum(jnp.square(grad_state)) + 1e-12)
@@ -507,7 +521,26 @@ class TRIRL_PPO:
                     else:
                         spr_scale = 1.0
 
-                    vmap_trirl_loss_fn = jax.vmap(trirl_loss_fn, in_axes=(None, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, None), out_axes=0)
+                    # Discriminator replay: store disc_replay_per_iteration random states of this rollout (iteration i
+                    # writes rows i*K..(i+1)*K-1, so nothing is overwritten), then give each agent row of the BCE and
+                    # gradient-penalty terms a uniformly drawn stored state (this iteration's included) with probability
+                    # disc_replay_frac
+                    if self.disc_replay_frac > 0:
+                        replay_k = self.disc_replay_per_iteration
+                        replay_iteration = jnp.asarray(combined_learning_iteration_step - 1).astype(jnp.int32)  # float when total_timesteps is
+                        key, write_key, use_key, pick_key = jax.random.split(key, 4)
+                        write_rows = jax.random.permutation(write_key, self.batch_size)[:replay_k]
+                        replay_buffer = jax.lax.dynamic_update_slice(
+                            replay_buffer, batch_states[write_rows].astype(replay_buffer.dtype),
+                            ((replay_iteration * replay_k) % self.disc_replay_size, 0))
+                        replay_filled = jnp.minimum((replay_iteration + 1) * replay_k, self.disc_replay_size)
+                        from_replay = jax.random.uniform(use_key, (self.batch_size,)) < self.disc_replay_frac
+                        replay_rows = jax.random.randint(pick_key, (self.batch_size,), 0, replay_filled)
+                        batch_disc_states = jnp.where(from_replay[:, None], replay_buffer[replay_rows], batch_states)
+                    else:
+                        batch_disc_states = batch_states
+
+                    vmap_trirl_loss_fn = jax.vmap(trirl_loss_fn, in_axes=(None, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, None), out_axes=0)
                     safe_mean = lambda x: jnp.mean(x) if x is not None else x
                     mean_vmapped_trirl_loss_fn = lambda *a, **k: tree.map_structure(safe_mean, vmap_trirl_loss_fn(*a, **k))
                     grad_trirl_loss_fn = jax.value_and_grad(mean_vmapped_trirl_loss_fn, argnums=(0), has_aux=True)
@@ -530,6 +563,7 @@ class TRIRL_PPO:
                         (trirl_loss, (metrics)), (discriminator_gradients) = grad_trirl_loss_fn(
                             discriminator_state.params,
                             batch_states[minibatch_indices_disc],
+                            batch_disc_states[minibatch_indices_disc],
                             batch_actions[minibatch_indices_disc],
                             batch_expert_states[minibatch_indices_disc],
                             batch_expert_actions[minibatch_indices_disc],
@@ -622,6 +656,11 @@ class TRIRL_PPO:
                         "reward/agent_end_mean": jnp.sum(agent_end * corr_reward_absorbing_state) / jnp.maximum(jnp.sum(agent_end), 1.0),
                         "reward/expert_end_mean": jnp.sum(expert_end * reward_expert_end) / jnp.maximum(jnp.sum(expert_end), 1.0),
                     }
+                    if self.disc_replay_frac > 0:
+                        # the same reward on 8192 stored states drawn for this iteration (compare with reward/agent_mean)
+                        reward_metrics["replay/filled_fraction"] = replay_filled / self.disc_replay_size
+                        reward_metrics["replay/used_fraction"] = jnp.mean(from_replay.astype(jnp.float32))
+                        reward_metrics["reward/replay_mean"] = jnp.mean(_ppo_reward((replay_buffer[replay_rows[:8192]], batch_actions[:8192])))
 
 
                     """ PPO + KL Penalty """
@@ -828,14 +867,14 @@ class TRIRL_PPO:
                     combined_learning_iteration_step = (multi_learning_iteration_step * self.nr_updates_per_multi_learning_iteration) + learning_iteration_step + 1
                     jax.debug.callback(callback, (combined_metrics, learning_iteration_step, combined_learning_iteration_step, parallel_seed_id))
 
-                    return (policy_state, critic_state, discriminator_state, corrected_reward_state, (expert_states, expert_actions, expert_next_states, expert_absorbing, expert_features), env_state, key), corrected_reward_state.params['params']['theta']  # the reward theta the policy uses (retraining / curriculum)
+                    return (policy_state, critic_state, discriminator_state, corrected_reward_state, replay_buffer, (expert_states, expert_actions, expert_next_states, expert_absorbing, expert_features), env_state, key), corrected_reward_state.params['params']['theta']  # the reward theta the policy uses (retraining / curriculum)
 
                 key, subkey = jax.random.split(key)
-                learning_iteration_carry, inner_thetas = jax.lax.scan(learning_iteration, (policy_state, critic_state, discriminator_state, corrected_reward_state,
+                learning_iteration_carry, inner_thetas = jax.lax.scan(learning_iteration, (policy_state, critic_state, discriminator_state, corrected_reward_state, replay_buffer,
                                                                                 (expert_states, expert_actions, expert_next_states, expert_absorbing, expert_features),
                                                                                 env_state, subkey), jnp.arange(self.nr_updates_per_multi_learning_iteration))
 
-                policy_state, critic_state, discriminator_state, corrected_reward_state, \
+                policy_state, critic_state, discriminator_state, corrected_reward_state, replay_buffer, \
                 (expert_states, expert_actions, expert_next_states, expert_absorbing, expert_features), \
                 env_state, key = learning_iteration_carry
 
@@ -909,10 +948,10 @@ class TRIRL_PPO:
                                        corrected_reward_state, eval_return_for_save)
                     jax.debug.callback(self.save_thetas, inner_thetas, multi_learning_iteration_step)
 
-                return (policy_state, critic_state, discriminator_state, corrected_reward_state, (expert_states, expert_actions, expert_next_states, expert_absorbing, expert_features), env_state, key), inner_thetas
+                return (policy_state, critic_state, discriminator_state, corrected_reward_state, replay_buffer, (expert_states, expert_actions, expert_next_states, expert_absorbing, expert_features), env_state, key), inner_thetas
 
 
-            _, all_thetas =  jax.lax.scan(multi_learning_and_eval_save_iteration, (policy_state, critic_state, discriminator_state, corrected_reward_state,
+            _, all_thetas =  jax.lax.scan(multi_learning_and_eval_save_iteration, (policy_state, critic_state, discriminator_state, corrected_reward_state, replay_buffer,
                                                                   (expert_states, expert_actions, expert_next_states, expert_absorbing, expert_features),
                                                                   env_state, key), jnp.arange(self.nr_multi_learning_and_eval_save_iterations))
 

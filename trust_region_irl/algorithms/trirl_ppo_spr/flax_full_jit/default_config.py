@@ -47,6 +47,13 @@ def get_config(algorithm_name):
     config.prediction_steps = 1
     config.spr_learning_mode = "standard" # "standard" | "decaying" | "freeze"
 
+    # Discriminator replay, off by default (disc_replay_frac = 0 leaves training unchanged). A buffer keeps
+    # disc_replay_per_iteration random agent states of every TRIRL iteration, so at the end it covers the whole training. In the
+    # agent side of the discriminator's BCE and gradient-penalty terms, every row is a buffer state with probability
+    # disc_replay_frac (else the current rollout's). The BYOL/SPR loss, PPO and the reward correction are unchanged.
+    config.disc_replay_frac = 0.0
+    config.disc_replay_per_iteration = 1024
+
     config.handle_absorbing_states = True
     config.reward_type = 'byol-observation-based'
     config.retraining = False
