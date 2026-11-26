@@ -52,4 +52,9 @@ def get_config(algorithm_name):
     config.retraining = False
     config.curriculum_learning = False
 
+    # PPO retraining on a frozen reward only (retraining=True, curriculum_learning=True)
+    config.retrain_reward_scale = 1.0  # multiplies the learnt reward; 0 = zero-reward control
+    config.retrain_absorbing_reward = float("nan")  # per-step reward of the absorbing state after a termination; nan = the learnt reward of the terminal observation
+    config.retrain_name_suffix = ""  # the retraining run is named <run_name>_ppo_retraining<suffix>
+
     return config

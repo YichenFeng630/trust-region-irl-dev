@@ -85,6 +85,11 @@ class PPO_RETRAINING_CURRICULUM:
         self.handle_absorbing_states = config.algorithm.handle_absorbing_states
         self.env_reward_frac = config.algorithm.env_reward_frac
         self.H_terminal = jnp.sum(jnp.log(self.train_env.single_action_space.high - self.train_env.single_action_space.low))
+        # Variants (trirl_ppo_spr default_config): scale of the learnt reward (0 = zero-reward control), and a fixed per-step
+        # reward for the absorbing state after a termination instead of the learnt reward of the terminal observation
+        self.reward_scale = float(config.algorithm.get("retrain_reward_scale", 1.0))
+        absorbing_reward = float(config.algorithm.get("retrain_absorbing_reward", float("nan")))
+        self.fixed_absorbing_reward = None if np.isnan(absorbing_reward) else absorbing_reward
 
         # Success-threshold curriculum, same as trirl_ppo (only when environment.curriculum_success=True)
         self.curriculum_success = config.environment.get("curriculum_success", False)
@@ -234,10 +239,15 @@ class PPO_RETRAINING_CURRICULUM:
                     states, next_states, actions, env_rewards, values, terminations, log_probs, old_action_means, infos = batch
 
                     # Learnt reward (already scaled by entropy_coef in the reward function), no reward correction
-                    learnt_rewards = self.reward_function(current_theta, states, actions, next_states, terminations, log_probs)
+                    raw_learnt_rewards = self.reward_function(current_theta, states, actions, next_states, terminations, log_probs)
+                    learnt_rewards = self.reward_scale * raw_learnt_rewards
+                    # Learnt reward of the next observation; at a termination it is the reward of the absorbing state
+                    raw_learnt_rewards_next = self.reward_function(current_theta, next_states, actions, next_states, terminations, log_probs)
                     if self.handle_absorbing_states:
                         # Reward of the absorbing state, evaluated at the next state (as in trirl_ppo)
-                        learnt_rewards_absorbing_state = self.reward_function(current_theta, next_states, actions, next_states, terminations, log_probs)
+                        learnt_rewards_absorbing_state = self.reward_scale * raw_learnt_rewards_next
+                        if self.fixed_absorbing_reward is not None:
+                            learnt_rewards_absorbing_state = jnp.full_like(learnt_rewards_absorbing_state, self.fixed_absorbing_reward)
                     else:
                         learnt_rewards_absorbing_state = jnp.asarray(0.0)
 
@@ -410,8 +420,16 @@ class PPO_RETRAINING_CURRICULUM:
                         jnp.exp(policy_state.params["params"]["policy_logstd"]))
 
                     optimization_metrics["correction/eta"] = eta
-                    optimization_metrics["reward/learnt_mean"] = jnp.mean(learnt_rewards)
-                    optimization_metrics["reward/learnt_std"] = jnp.std(learnt_rewards)
+                    # learnt reward as the reward model gives it (before retrain_reward_scale)
+                    optimization_metrics["reward/learnt_mean"] = jnp.mean(raw_learnt_rewards)
+                    optimization_metrics["reward/learnt_std"] = jnp.std(raw_learnt_rewards)
+                    # terminations (ball lost): their share, the learnt reward of the terminal observation, the absorbing
+                    # reward used for it (times gamma / (1 - gamma) in the return)
+                    end = terminations.astype(jnp.float32)
+                    n_end = jnp.maximum(jnp.sum(end), 1.0)
+                    optimization_metrics["reward/end_fraction"] = jnp.mean(end)
+                    optimization_metrics["reward/learnt_end_mean"] = jnp.sum(end * raw_learnt_rewards_next) / n_end
+                    optimization_metrics["reward/absorbing_used_mean"] = jnp.sum(end * learnt_rewards_absorbing_state) / n_end
 
                     # Logging
                     combined_metrics = {**infos, **optimization_metrics}
