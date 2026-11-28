@@ -585,9 +585,7 @@ class PPO_RETRAINING_CURRICULUM:
         # We REMOVED the os.rename line that was deleting the .zip extension
         shutil.rmtree(f"{self.save_path}/tmp")
 
-        if self.track_wandb:
-            # Note: Added .zip here so wandb uploads the correctly named archive
-            wandb.save(f"{self.save_path}/{file_name}.zip", base_path=self.save_path)
+        # Model files are not uploaded to W&B (periodic checkpoints filled the W&B storage); they stay in save_path
 
     def load(config, train_env, eval_env, run_path, writer, explicitly_set_algorithm_params):
         splitted_path = config.runner.load_model.split("/")

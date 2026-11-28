@@ -30,12 +30,12 @@
  "nr_parallel_seeds": 1,
  "nr_steps": 128,
  "prediction_steps": 5,
- "pretrain_env_steps": 25000000.0,
+ "pretrain_env_steps": 200000000.0,
  "retraining": false,
  "reward_type": "byol-embodiment-free",
  "std_dev": 0.4,
  "target_momentum": 0.99,
- "total_timesteps": 500000000.0,
+ "total_timesteps": 300000000.0,
  "w_disc_loss": 1.0,
  "warmup_env_steps": 0
 }

@@ -102,6 +102,7 @@ class TRIRL_PPO:
         self.warmup_env_steps = config.algorithm.warmup_env_steps
         self.w_disc_loss = config.algorithm.w_disc_loss
         self.target_momentum = config.algorithm.target_momentum
+        self.save_every_env_steps = int(float(config.algorithm.get("save_every_env_steps", 0)))   # > 0: also keep a checkpoint every this many env steps (step_<M>M.model), to choose the reward checkpoint afterwards
         self.prediction_steps = config.algorithm.prediction_steps
         self.spr_learning_mode = config.algorithm.spr_learning_mode
         if self.spr_learning_mode not in ["standard", "decaying", "freeze"]:
@@ -893,9 +894,17 @@ class TRIRL_PPO:
                                             if self.evaluation_active else jnp.asarray(-jnp.inf))
 
                     def save_with_check(policy_state, critic_state, discriminator_state, corrected_reward_state,
-                                        eval_return):
+                                        eval_return, iteration):
                         self.save(policy_state, critic_state, discriminator_state,
                                   corrected_reward_state)  # latest.model
+
+                        if self.save_every_env_steps > 0:   # periodic checkpoint when this save crosses a multiple of save_every_env_steps
+                            steps_per_save = self.nr_updates_per_multi_learning_iteration * self.nr_steps * self.nr_envs
+                            step = (int(np.asarray(iteration).reshape(-1)[0]) + 1) * steps_per_save
+                            if step // self.save_every_env_steps > (step - steps_per_save) // self.save_every_env_steps:
+                                name = f"step_{int(round(step / 1e6)):04d}M.model"
+                                self.save(policy_state, critic_state, discriminator_state, corrected_reward_state, file_name=name)
+                                rlx_logger.info(f"[save-periodic] {name} at {step} env steps")
 
                         if self.evaluation_active:
                             current_return = float(np.asarray(eval_return).reshape(-1)[0])
@@ -909,7 +918,7 @@ class TRIRL_PPO:
                                     f"[save-best] new best eval/episode_return={current_return:.4f} -> {self.best_model_file_name}")
 
                     jax.debug.callback(save_with_check, policy_state, critic_state, discriminator_state,
-                                       corrected_reward_state, eval_return_for_save)
+                                       corrected_reward_state, eval_return_for_save, multi_learning_iteration_step)
                     jax.debug.callback(self.save_thetas, inner_thetas, multi_learning_iteration_step)
 
                 return (policy_state, critic_state, discriminator_state, corrected_reward_state, (expert_states, expert_actions, expert_next_states, expert_absorbing, expert_features), env_state, key), inner_thetas
@@ -994,8 +1003,7 @@ class TRIRL_PPO:
         shutil.make_archive(f"{self.save_path}/{file_name}", "zip", f"{self.save_path}/tmp")
         shutil.rmtree(f"{self.save_path}/tmp")
 
-        if self.track_wandb:
-            wandb.save(f"{self.save_path}/{file_name}.zip", base_path=self.save_path)
+        # Model files are not uploaded to W&B (periodic checkpoints filled the W&B storage); they stay in save_path
 
     def load(config, train_env, eval_env, run_path, writer, explicitly_set_algorithm_params):
         splitted_path = config.runner.load_model.split("/")

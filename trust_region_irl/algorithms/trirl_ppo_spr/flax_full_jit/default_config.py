@@ -8,7 +8,7 @@ def get_config(algorithm_name):
 
     config.device = "gpu"  # cpu, gpu
     config.nr_parallel_seeds = 1
-    config.total_timesteps = 2e9
+    config.total_timesteps = 300e6      # paper protocol (docs/paper_experiments.md): TRIRL training 300M env steps for every task
     config.learning_rate = 4e-4
     config.anneal_learning_rate = True
     config.nr_steps = 128
@@ -41,7 +41,8 @@ def get_config(algorithm_name):
 
     # BYOL Params
     config.target_momentum = 0.99 # For EMA
-    config.pretrain_env_steps = 50e6 # Environment steps of encoder-only pre-training before TRIRL (not counted in total_timesteps)
+    config.pretrain_env_steps = 200e6   # paper protocol: 200M env steps of encoder-only (SPR) pretraining before TRIRL for every task (not counted in total_timesteps)
+    config.save_every_env_steps = 25e6  # paper protocol: also keep a checkpoint every 25M env steps (models/step_<M>M.model.zip); 0 = only best and latest
     config.warmup_env_steps = 0 # TRIRL steps during which the discriminator loss does not train the encoder
     config.w_disc_loss = 1.0
     config.prediction_steps = 1

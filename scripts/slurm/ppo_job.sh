@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH -p main
-#SBATCH --exclude=dgx-station
+#SBATCH --exclude=cn[01-09],cn[11-12],cn14
 #SBATCH --gres=gpu:1
 #SBATCH -c 1
 #SBATCH --mem=16G
