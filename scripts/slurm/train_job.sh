@@ -11,10 +11,10 @@
 #   ALGO_ARGS="--algorithm.total_timesteps=500e6 --algorithm.reward_type=byol-embodiment-free" \
 #   ENV_ARGS="--environment.horizon=200" sbatch -t 24:00:00 scripts/slurm/train_job.sh
 #
-# Variables: ALGO (trirl_ppo_spr.flax_full_jit), ENV_NAME (pusht_mjx), IMPL (warp), SEED (0), NR_ENVS (4096), RUN_NAME,
+# Variables: ALGO (spirl.flax_full_jit), ENV_NAME (pusht_mjx), IMPL (warp), SEED (0), NR_ENVS (4096), RUN_NAME,
 # PROJECT, EXP_NAME, ALGO_ARGS, ENV_ARGS, WANDB (True), WANDB_ENTITY (trirl), SAVE (True); see scripts/slurm/common.sh.
-source "${SLURM_SUBMIT_DIR:-$PWD}/scripts/slurm/common.sh"
-ALGO=${ALGO:-trirl_ppo_spr.flax_full_jit}; ENV_NAME=${ENV_NAME:-pusht_mjx}; IMPL=${IMPL:-warp}; SEED=${SEED:-0}; NR_ENVS=${NR_ENVS:-4096}
+source "${REPO:-${SLURM_SUBMIT_DIR:-$PWD}}/scripts/slurm/common.sh"   # REPO (exported) lets jobs be submitted from anywhere
+ALGO=${ALGO:-spirl.flax_full_jit}; ENV_NAME=${ENV_NAME:-pusht_mjx}; IMPL=${IMPL:-warp}; SEED=${SEED:-0}; NR_ENVS=${NR_ENVS:-4096}
 RUN_NAME=${RUN_NAME:-${ENV_NAME}_${IMPL}_s${SEED}}; PROJECT=${PROJECT:-$ENV_NAME}; EXP_NAME=${EXP_NAME:-${ALGO%%.*}}
 WANDB=${WANDB:-True}; WANDB_ENTITY=${WANDB_ENTITY:-trirl}; SAVE=${SAVE:-True}
 LOG=$LOG_DIR/${RUN_NAME}_${SLURM_JOB_ID}.console
@@ -30,4 +30,15 @@ wait $PID; RC=$?
 grep -q "overflow - please increase" "$LOG" && { echo "run stopped: buffer overflow"; exit 3; }
 # RL-X logs exceptions (e.g. GPU out of memory) instead of raising them, so the process exits 0: fail the job explicitly
 grep -q "Uncaught exception" "$LOG" && { echo "run failed:"; grep -m1 -B2 -A3 "RESOURCE_EXHAUSTED\|Uncaught exception" "$LOG" | head -8; exit 4; }
+EVAL_RUN_DIR=$REPO/experiments/runs/$PROJECT/$EXP_NAME/$RUN_NAME
+# Final evaluation in the same job, on best and latest (experiments/evaluation/final_eval.py: the run's env, Warp), added to this run's W&B entry
+if [[ "$ENV_NAME" =~ ^(pusht_mjx|pizza_dr_mjx|balance_fr3_mjx)$ && $RC -eq 0 ]]; then
+  WID=$(grep -ao "wandb.ai/[^ ]*/runs/[a-z0-9]*" "$LOG" | head -1 | sed 's#.*/runs/##')
+  python -u "$REPO/experiments/evaluation/final_eval.py" --run-dir "$EVAL_RUN_DIR" --env-name "$ENV_NAME" --env-args="$ENV_ARGS" --checkpoints best,latest \
+    --wandb-run-id "$WID" --wandb-project "$PROJECT" --wandb-entity "$WANDB_ENTITY" > "${LOG%.console}.final_eval" 2>&1; ERC=$?
+  grep "\[final_eval\]" "${LOG%.console}.final_eval"
+  # a failed evaluation is reported but does not fail the job: the training and its checkpoint are fine, and the PushT retraining / transfer
+  # jobs start only after a successful training job (afterok). Rerun the evaluation alone with experiments/evaluation/final_eval.py
+  [ $ERC -ne 0 ] && { echo "WARNING final evaluation failed (training OK; rerun final_eval.py):"; tail -15 "${LOG%.console}.final_eval"; }
+fi
 echo "exit code $RC"; exit $RC

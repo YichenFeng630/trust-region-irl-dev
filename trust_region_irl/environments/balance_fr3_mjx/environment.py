@@ -76,9 +76,9 @@ class BalanceFR3:
     OBS_CLIP = 10.0
     BALL_XY_BOX = ((-0.09, -0.092), (0.094, 0.099))   # plate-local ball start range, as BaMPC's scenario bank and the demos
 
-    def __init__(self, render=False, horizon=200, impl="jax", nr_envs=64, contacts_per_env=64, obs_mode="full",
+    def __init__(self, render=False, horizon=600, impl="jax", nr_envs=64, contacts_per_env=64, obs_mode="positions_history",
                  ball_mass_scale=1.0, tilt_gain_scale=1.0, ik_k_pos_scale=1.0, ik_k_yaw_scale=1.0, ik_damping_scale=1.0,
-                 lost_terminates=False):
+                 lost_terminates=False, reward_style="bampc_cost"):
         assert obs_mode in ("full", "positions_history"), obs_mode
         self.obs_mode = obs_mode
         # dynamics variants for reward-transfer tests (all 1.0 = BaMPC's nominal task): ball mass (inertia scaled with it,
@@ -121,6 +121,8 @@ class BalanceFR3:
         self.max_tilt_vel = float(p.get("max_tilt_vel", 1.0))
         self.tilt_gain = float(tilt_gain_scale)
         self.lost_terminates = bool(lost_terminates)
+        assert reward_style in ("bampc_cost", "neg_dist"), reward_style
+        self.reward_style = reward_style
         self.ee_home_pos = jnp.asarray(p["ee_home_pos"], jnp.float32); self.ee_home_quat = jnp.asarray(p["ee_home_quat"], jnp.float32)
         self.rest_z = float(p["ball_local_z"]); self.lost_margin = float(p["lost_margin"])
         self.home_qpos = jnp.asarray(p["home_qpos"], jnp.float32)
@@ -254,6 +256,15 @@ class BalanceFR3:
             o = jnp.concatenate([pos, goal_v, pos if prev_pos is None else prev_pos] + arm)
         return jnp.clip(jnp.nan_to_num(o, nan=0.0, posinf=self.OBS_CLIP, neginf=-self.OBS_CLIP), -self.OBS_CLIP, self.OBS_CLIP)
 
+    # BaMPC's Balance-FR3 cost with the reward profile of the demos (configs/reward/balance_fr3.yaml, sampling "task"): w_pos = 30 on the squared
+    # 3-D ball-to-goal distance (its "position" sensor; both are spheres, so inertial = body frame), w_orient = w_ctrl = w_arm_home = 0
+    BAMPC_W_POS = 30.0
+
+    def bampc_cost(self, data, gl):
+        pp, R = self._plate(data)
+        goal = pp + R @ jnp.array([gl[0], gl[1], self.rest_z])
+        return self.BAMPC_W_POS * jnp.sum(jnp.square(data.xpos[self.ball_id] - goal))
+
     def _metrics(self, data, gl):
         pp, R = self._plate(data)
         goal = pp + R @ jnp.array([gl[0], gl[1], self.rest_z])
@@ -269,7 +280,7 @@ class BalanceFR3:
     @partial(jax.vmap, in_axes=(None, 0, None))
     def reset(self, key, eval_mode):
         obs0 = jnp.zeros(self.single_observation_space.shape, dtype=jnp.float32)
-        info = {k: 0.0 for k in ("rollout/episode_return", "rollout/goal_dist", "rollout/goal_dist_2nd_half", "rollout/ball_lost",
+        info = {k: 0.0 for k in ("rollout/episode_return", "rollout/goal_dist", "rollout/goal_dist_2nd_half", "rollout/ball_lost", "rollout/task_score",
                                  "rollout/diverged", "env_info/goal_dist", "env_info/ball_lost", "env_info/diverged",
                                  "rollout/goal_family", "env_info/goal_speed")}
         info["rollout/episode_length"] = 0
@@ -316,7 +327,9 @@ class BalanceFR3:
         store["lost"] = jnp.maximum(store["lost"], lost.astype(jnp.float32))
         store["dist_sum"] += dist
         store["dist_sum_2nd"] += jnp.where(store["episode_length"] > self.horizon // 2, dist, 0.0)
-        reward = -dist   # logging only (env_reward_frac = 0 in IRL)
+        # paper: the return is the negative of BaMPC's cost (logging and eval only: env_reward_frac = 0 in IRL); neg_dist = the earlier -|ball - goal|_xy
+        reward = -self.bampc_cost(obs_data, gl) if self.reward_style == "bampc_cost" else -dist
+        reward = jnp.nan_to_num(reward, nan=-1000.0, posinf=0.0, neginf=-1000.0)
         diverged = jnp.any(jnp.isnan(data.qpos)) | jnp.any(jnp.isnan(data.qvel))
         at_horizon = store["episode_length"] >= self.horizon
         truncated = at_horizon | diverged
@@ -332,7 +345,9 @@ class BalanceFR3:
         for k, v in (("rollout/episode_return", store["episode_return"]), ("rollout/episode_length", store["episode_length"]),
                      ("rollout/goal_dist", store["dist_sum"] / n), ("rollout/goal_dist_2nd_half", store["dist_sum_2nd"] / jnp.maximum(n - self.horizon // 2, 1)),
                      ("rollout/ball_lost", store["lost"]), ("rollout/diverged", diverged.astype(jnp.float32)),
-                     ("rollout/goal_family", store["fam"].astype(jnp.float32))):
+                     ("rollout/goal_family", store["fam"].astype(jnp.float32)),
+                     # task score for choosing best.model (higher is better): minus the mean ball-goal distance over the 2nd half (m); -1 m if the ball was lost or the episode diverged
+                     ("rollout/task_score", jnp.where((store["lost"] > 0.5) | diverged, -1.0, -store["dist_sum_2nd"] / jnp.maximum(n - self.horizon // 2, 1)))):
             state.info[k] = jnp.where(done, v, state.info[k])
         state = state.replace(key=key, info_episode_store=store)
 

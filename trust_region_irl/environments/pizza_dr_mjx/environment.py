@@ -9,20 +9,35 @@ the planar tool velocity (2-D action in [-1, 1] x MAX_SPEED, through a different
   3. spreading: coverage (tool-swept area, the same model the real robot computes from FK + the OptiTrack pizza centre)
      only counts after touchdown
   4. standing still on the pizza for STILL_STEPS steps lifts the tool back to the travel height (the natural end)
+task_mode="flat" drops the travel, touchdown and lift-off: the tool starts at the spreading height at a random point inside
+the sauce disc and stays at that height the whole episode, so coverage counts from the first step and there is no
+natural end (the expert stops once the sauce disc is covered and stands still until the horizon).
 
-Observation (212, raw, no hand features): ee xyz (world), pizza centre xy, pizza radius, arm joint positions (7) and
-velocities (7), swept-area grid (N_RAD x N_ANG polar cells anchored at the pizza centre, scaled to the sauce disc of
-radius R - CRUST, 1 = swept). The policy and critic see all of it; encoder_input_indices (everything but the arm
-joints) is the embodiment-free input of the learned reward (reward_type=byol-embodiment-free).
+Observation (raw, no hand features). The policy and critic see all of it; encoder_input_indices (everything but the
+arm joints) is the embodiment-free input of the learned reward (reward_type=byol-embodiment-free).
+  obs_mode="full" (212): ee xyz (world), pizza centre xy and radius, arm joint positions (7) and velocities (7), swept
+      grid (N_RAD x N_ANG polar cells anchored at the pizza centre, scaled to the sauce disc of radius R - CRUST, 1 = swept)
+  obs_mode="grid_only" (257): no tool position at all; pizza centre xy and radius, arm joints (14), the swept grid, and
+      two outer rings of N_ANG cells marked the same way: the crust (R - CRUST to R; swept when the spiral reaches the
+      sauce edge) and just off the pizza (R to R + OUTER_W; swept when the tool leaves it)
+  obs_mode="full_xy" (211): full without the tool height (tool x, y, pizza, arm joints, sauce grid), for task_mode=flat
+      where the height never changes; the learned reward sees tool x, y, pizza and the grid, as with full
+  obs_mode="full_xy_rings" (259): full_xy plus the crust ring (24) and the off-pizza ring (24) at the end; the learned
+      reward sees tool x, y, pizza, the sauce grid and both rings
+  obs_mode="xy_rings_nopizza" (256): full_xy_rings without the pizza centre and radius (tool x, y, arm joints, sauce grid,
+      rings), for a fixed pizza (fixed_pizza), where they never change
+  obs_mode="grid_ee" (259): grid_only plus the tool's world x, y at the end, for the policy and critic only (the learned
+      reward sees the same inputs as with grid_only: pizza and grids)
 
-Coverage (the mean of the grid, a metric only) and the env reward (logging only, env_reward_frac=0 in IRL) never shape
-the policy directly. The pizza board in the scene XML is visual only: the tool never touches it.
+Coverage is the mean of the sauce-disc grid only (the outer rings never count), a metric like the env reward (logging
+only, env_reward_frac=0 in IRL); neither shapes the policy directly. The pizza board in the scene XML is visual only: the tool never touches it.
 """
 from copy import deepcopy
 from functools import partial
 from pathlib import Path
 
 import mujoco
+import os
 import numpy as np
 import jax
 import jax.numpy as jnp
@@ -40,6 +55,7 @@ except ImportError:
 
 DATA = Path(__file__).resolve().parent / "data"
 START_TABLE = DATA / "start_table.npz"
+START_TABLE_FLAT = DATA / "start_table_flat.npz"   # task_mode="flat": the same, with the tool at the spreading height
 
 
 def _select_state(pred, a, b):
@@ -107,10 +123,35 @@ class PizzaSpreadDR:
     TOUCH_R = 0.01                      # start the descent when the tool is this close to the centre, m
     LANDED_DZ = 0.003                   # counts as touched down within this height of Z_HOLD, m
     CRUST = 0.015                       # sauce-free rim, m: coverage is measured over the sauce disc of radius R - CRUST
+    OUTER_W = 0.025                     # grid_only: width of the off-pizza ring beyond the rim, m (the default wander margin)
+    START_GAP = 0.005                   # flat: start with the tool edge at least this far inside the sauce edge, m
     STILL_ACT, STILL_STEPS = 0.05, 10   # lift-off: commanded planar action below STILL_ACT for STILL_STEPS steps (0.5 s) while spreading
 
     def __init__(self, render, horizon=800, success_threshold=0.90, end_on_success=False, wander_margin=None, wander_hold_s=None,
-                 impl="jax", nr_envs=64, contacts_per_env=64, ls_iterations=None):
+                 impl="jax", nr_envs=64, contacts_per_env=64, ls_iterations=None, obs_mode="full", task_mode="lift", off_pizza_terminates=False, flat_start="sauce", flat_spread_from_centre=False, flat_end_on_still=False,
+                 fixed_pizza="", start_at_centre=False):
+        assert obs_mode in ("full", "full_xy", "full_xy_rings", "xy_rings_nopizza", "grid_only", "grid_ee"), obs_mode
+        # fixed_pizza="cx,cy,R" (m): the same pizza in every episode instead of a random one; start_at_centre: the tool starts at
+        # the start-table pose closest to the pizza centre in every episode (instead of a random pose on the pizza)
+        self.fixed_pizza = tuple(float(v) for v in fixed_pizza.split(",")) if fixed_pizza else None
+        assert self.fixed_pizza is None or len(self.fixed_pizza) == 3, fixed_pizza
+        self.start_at_centre = bool(start_at_centre)
+        self.eval_nr_envs = 1 if (self.fixed_pizza is not None and self.start_at_centre) else None
+        assert flat_start in ("sauce", "pizza"), flat_start
+        self.flat_start = flat_start
+        # task_mode=flat: True = as in lift mode, the tool first goes to the centre without spreading (no coverage, no wander
+        # cut; at spreading height, nothing changes height) and spreading starts within TOUCH_R of the centre
+        self.flat_spread_from_centre = bool(flat_spread_from_centre)
+        self.FLAT_FROM_CENTRE = task_mode == "flat" and self.flat_spread_from_centre
+        # task_mode=flat: True = the episode ends (terminated) after STILL_STEPS of standing still while spreading, the
+        # signal that lifts the tool off in lift mode (the expert's natural end)
+        self.FLAT_END_ON_STILL = task_mode == "flat" and bool(flat_end_on_still)
+        assert task_mode in ("lift", "flat"), task_mode
+        self.task_mode = task_mode
+        # True: touching the off-pizza ring (tool edge past the rim) ends the episode as a failure (terminated, an absorbing
+        # state), not a cut (truncated, which costs the policy only the reward it would have earned later)
+        self.off_pizza_terminates = bool(off_pizza_terminates)
+        self.obs_mode = obs_mode
         self.horizon = horizon
         self.success_threshold = success_threshold
         self.end_on_success = end_on_success   # False: fixed horizon, coverage is only an evaluation metric (no termination bias)
@@ -161,15 +202,27 @@ class PizzaSpreadDR:
         ir = (np.arange(self.N_RAD) + 0.5) / self.N_RAD
         ia = (np.arange(self.N_ANG) + 0.5) / self.N_ANG * 2 * np.pi - np.pi
         self.unit_cells = jnp.asarray(np.stack([np.outer(ir, np.cos(ia)), np.outer(ir, np.sin(ia))], -1).reshape(-1, 2), jnp.float32)
-        if START_TABLE.exists():   # arm poses with the tool at travel height over a grid of xy (scripts/pizza/build_start_table.py)
-            t = np.load(START_TABLE)
+        self.start_table = START_TABLE_FLAT if task_mode == "flat" else START_TABLE
+        if self.start_table.exists():   # arm poses with the tool at travel (flat: spreading) height over a grid of xy (scripts/pizza/build_start_table.py)
+            t = np.load(self.start_table)
             self.start_qpos, self.start_xy = jnp.asarray(t["qpos"], jnp.float32), jnp.asarray(t["xy"], jnp.float32)
         else:
             self.start_qpos, self.start_xy = None, None
 
         n_cells = self.N_RAD * self.N_ANG
-        obs_dim = 6 + 14 + n_cells   # ee xyz, pizza cx/cy/R, arm joint pos (7) and vel (7), swept grid
-        self.encoder_input_indices = tuple(range(0, 6)) + tuple(range(20, obs_dim))   # embodiment-free: no arm joints
+        if obs_mode == "full":
+            obs_dim = 6 + 14 + n_cells   # ee xyz, pizza cx/cy/R, arm joint pos (7) and vel (7), swept grid
+            self.encoder_input_indices = tuple(range(0, 6)) + tuple(range(20, obs_dim))   # embodiment-free: no arm joints
+        elif obs_mode == "xy_rings_nopizza":
+            obs_dim = 2 + 14 + n_cells + 2 * self.N_ANG   # ee xy, arm joints (14), swept grid, crust and off-pizza rings
+            self.encoder_input_indices = tuple(range(0, 2)) + tuple(range(16, obs_dim))   # embodiment-free: no arm joints
+        elif obs_mode in ("full_xy", "full_xy_rings"):
+            obs_dim = 5 + 14 + n_cells + (2 * self.N_ANG if obs_mode == "full_xy_rings" else 0)   # ee xy, pizza cx/cy/R, arm joints (14), swept grid (+ crust and off-pizza rings)
+            self.encoder_input_indices = tuple(range(0, 5)) + tuple(range(19, obs_dim))   # embodiment-free: no arm joints
+        else:
+            grids_end = 3 + 14 + n_cells + 2 * self.N_ANG   # pizza cx/cy/R, arm joints, swept grid, crust and off-pizza rings
+            obs_dim = grids_end + (2 if obs_mode == "grid_ee" else 0)   # grid_ee: + tool x, y (policy and critic only)
+            self.encoder_input_indices = tuple(range(0, 3)) + tuple(range(17, grids_end))   # pizza and grids: no arm joints, no tool position
         self.single_action_space = BoxSpace(low=-jnp.ones(2), high=jnp.ones(2), shape=(2,), dtype=jnp.float32)
         self.single_observation_space = BoxSpace(low=-np.inf, high=np.inf, shape=(obs_dim,), dtype=np.float32)
         self.single_features_shape = BoxSpace(low=-np.inf, high=np.inf, shape=(obs_dim,), dtype=np.float32)
@@ -181,7 +234,9 @@ class PizzaSpreadDR:
 
     # ------------------------------------------------------------ sampling #
     def sample_pizza(self, key):
-        """Radius, then a centre in the reachable band for that radius (polar around the robot base)."""
+        """Radius, then a centre in the reachable band for that radius (polar around the robot base); fixed_pizza: always that one."""
+        if self.fixed_pizza is not None:
+            return jnp.asarray(self.fixed_pizza[:2], jnp.float32), jnp.float32(self.fixed_pizza[2])
         k_r, k_d, k_a = jax.random.split(key, 3)
         R = jax.random.uniform(k_r, minval=self.R_MIN, maxval=self.R_MAX)
         f = (R - self.R_MIN) / (self.R_MAX - self.R_MIN)
@@ -192,8 +247,12 @@ class PizzaSpreadDR:
         return self.base_xy + d * jnp.array([jnp.cos(a), jnp.sin(a)]), R
 
     def sample_start(self, key, centre, R):
-        """A random start-table pose with the tool above the pizza (uniform over the table points inside the disc)."""
-        inside = jnp.linalg.norm(self.start_xy - centre, axis=-1) <= R
+        """A random start-table pose with the tool above the pizza (uniform over the table points inside the disc). Flat: the
+        tool is already on the pizza, so it starts with its footprint inside the sauce disc (the rings stay untouched)."""
+        if self.start_at_centre:   # the table pose closest to the centre, every episode
+            return self.start_qpos[jnp.argmin(jnp.linalg.norm(self.start_xy - centre, axis=-1))]
+        r_max = R - self.CRUST - self.TOOL_R - self.START_GAP if (self.task_mode == "flat" and self.flat_start == "sauce") else R
+        inside = jnp.linalg.norm(self.start_xy - centre, axis=-1) <= r_max
         score = jnp.where(inside, jax.random.uniform(key, (self.start_xy.shape[0],)), -1.0)
         return self.start_qpos[jnp.argmax(score)]
 
@@ -209,9 +268,31 @@ class PizzaSpreadDR:
         d = jnp.linalg.norm(self.unit_cells * R - (xy - centre), axis=-1)
         return jnp.maximum(visited, (d <= self.TOOL_R).astype(jnp.float32))
 
+    def _mark_outer(self, outer, xy, centre, R):
+        """Outer rings (crust, then off the pizza): mark the sector under the tool in every ring its footprint overlaps.
+        The expert's closing loop runs with the tool edge 0.75 cm into the crust, so it sweeps the whole crust ring; the
+        off-pizza ring is only swept when the tool edge crosses the rim."""
+        q = xy - centre
+        r = jnp.linalg.norm(q)
+        ia = jnp.clip(((jnp.arctan2(q[1], q[0]) + jnp.pi) / (2 * jnp.pi) * self.N_ANG).astype(jnp.int32), 0, self.N_ANG - 1)
+        crust = (r + self.TOOL_R > R - self.CRUST) & (r - self.TOOL_R < R)
+        off = (r + self.TOOL_R > R) & (r - self.TOOL_R < R + self.OUTER_W)
+        outer = jnp.where(crust, outer.at[ia].set(1.0), outer)
+        return jnp.where(off, outer.at[self.N_ANG + ia].set(1.0), outer)
+
     def _obs(self, data, store):
-        p = data.xpos[self.ee_body_id]
-        obs = jnp.concatenate([p, store["pizza"], data.qpos[self.arm_qadr], data.qvel[self.arm_dofadr], store["visited"]])
+        arm = [data.qpos[self.arm_qadr], data.qvel[self.arm_dofadr]]
+        if self.obs_mode == "full":
+            obs = jnp.concatenate([data.xpos[self.ee_body_id], store["pizza"]] + arm + [store["visited"]])
+        elif self.obs_mode == "full_xy":
+            obs = jnp.concatenate([data.xpos[self.ee_body_id][:2], store["pizza"]] + arm + [store["visited"]])
+        elif self.obs_mode == "xy_rings_nopizza":
+            obs = jnp.concatenate([data.xpos[self.ee_body_id][:2]] + arm + [store["visited"], store["visited_outer"]])
+        elif self.obs_mode == "full_xy_rings":
+            obs = jnp.concatenate([data.xpos[self.ee_body_id][:2], store["pizza"]] + arm + [store["visited"], store["visited_outer"]])
+        else:
+            obs = jnp.concatenate([store["pizza"]] + arm + [store["visited"], store["visited_outer"]] +
+                                  ([data.xpos[self.ee_body_id][:2]] if self.obs_mode == "grid_ee" else []))
         return jnp.clip(jnp.nan_to_num(obs, nan=0.0, posinf=self.OBS_CLIP, neginf=-self.OBS_CLIP), -self.OBS_CLIP, self.OBS_CLIP)
 
     def _geom(self, data, store):
@@ -223,21 +304,23 @@ class PizzaSpreadDR:
     # ------------------------------------------------------------ rollout #
     @partial(jax.vmap, in_axes=(None, 0, None))
     def reset(self, key, eval_mode):
-        assert self.start_qpos is not None, f"missing {START_TABLE}; run scripts/pizza/build_start_table.py"
+        assert self.start_qpos is not None, f"missing {self.start_table}; run scripts/pizza/build_start_table.py" + (" flat" if self.task_mode == "flat" else "")
         obs0 = jnp.zeros(self.single_observation_space.shape, dtype=jnp.float32)
-        info = {k: 0.0 for k in ("rollout/episode_return", "rollout/is_success", "rollout/task_err", "rollout/coverage",
-                                 "rollout/off_pizza_frac", "rollout/diverged", "rollout/wandered_off", "rollout/touchdown_step", "rollout/lift_step", "env_info/lifted",
+        info = {k: 0.0 for k in ("rollout/episode_return", "rollout/is_success", "rollout/task_err", "rollout/coverage", "rollout/task_score",
+                                 "rollout/off_pizza_frac", "rollout/diverged", "rollout/wandered_off", "rollout/left_pizza", "rollout/still_end", "rollout/touchdown_step", "rollout/lift_step", "env_info/lifted",
                                  "rollout/success_clean", "rollout/clean_finish", "rollout/lifted", "rollout/coverage_at_wander", "rollout/episode_length_all",
                                  "env_info/coverage", "env_info/radius", "env_info/off_pizza", "env_info/is_success",
                                  "env_info/task_err", "env_info/diverged", "env_info/touched_down", "env_info/pizza_R")}
         info["rollout/episode_length"] = 0
-        store = self._fresh_store(jnp.zeros(3), 0)
+        store = self._fresh_store(jnp.zeros(3), 0, 1.0 if eval_mode else 0.0)
         return self._reset(State(self.mjx_data, obs0, obs0, 0.0, False, False, info, store, key))
 
-    def _fresh_store(self, pizza, length):
+    def _fresh_store(self, pizza, length, eval_flag=0.0):
+        # phase: flat + start_at_centre starts spreading at step 0 (no travel phase to slip out of before the 1 cm trigger; the demos spread from step 1 either way)
         return {"episode_return": 0.0, "episode_length": length, "visited": jnp.zeros(self.N_RAD * self.N_ANG, jnp.float32),
-                "pizza": jnp.asarray(pizza, jnp.float32), "phase": 0.0, "touchdown_step": 0.0, "off_steps": 0.0, "wander_steps": 0.0,
-                "still_steps": 0.0, "lift_step": 0.0}
+                "visited_outer": jnp.zeros(2 * self.N_ANG, jnp.float32),
+                "pizza": jnp.asarray(pizza, jnp.float32), "phase": 1.0 if (self.task_mode == "flat" and (not self.FLAT_FROM_CENTRE or self.start_at_centre)) else 0.0, "touchdown_step": 0.0, "off_steps": 0.0, "wander_steps": 0.0,
+                "still_steps": 0.0, "lift_step": 0.0, "eval": jnp.float32(eval_flag), "wandered_ever": 0.0}
 
     @partial(jax.jit, static_argnums=(0,))
     def _reset(self, state):
@@ -245,7 +328,7 @@ class PizzaSpreadDR:
         centre, R = self.sample_pizza(k_p)
         qpos = self.initial_qpos.at[self.arm_qadr].set(self.sample_start(k_s, centre, R))
         data = mjx.forward(self.mjx_model, self.mjx_data.replace(qpos=qpos, qvel=self.initial_qvel, ctrl=jnp.zeros(self.mjx_model.nu)))
-        store = self._fresh_store(jnp.concatenate([centre, R[None]]), 0)
+        store = self._fresh_store(jnp.concatenate([centre, R[None]]), 0, state.info_episode_store["eval"])   # an eval env stays an eval env over auto-resets
         info = dict(state.info)
         info.update({"env_info/coverage": 0.0, "env_info/is_success": 0.0, "env_info/diverged": 0.0, "env_info/touched_down": 0.0,
                      "env_info/pizza_R": R, "env_info/task_err": 1.0})
@@ -267,7 +350,7 @@ class PizzaSpreadDR:
         landed = spreading_phase & (ee[2] - self.Z_HOLD < self.LANDED_DZ)
         frozen = (spreading_phase & ~landed) | (phase > 1.5)   # xy held while descending and after lift-off
         vel_xy = jnp.clip(action, -1.0, 1.0) * self.MAX_SPEED * jnp.where(frozen, 0.0, 1.0)
-        z_target = jnp.where(spreading_phase, self.Z_HOLD, self.Z_TRAVEL)
+        z_target = jnp.where(spreading_phase | self.FLAT_FROM_CENTRE, self.Z_HOLD, self.Z_TRAVEL)   # flat: always at spreading height
 
         def substep(data, _):
             dq = self._differential_ik(data, vel_xy, z_target)
@@ -283,10 +366,11 @@ class PizzaSpreadDR:
         store["phase"] = jnp.where(start_descent, 1.0, phase)
         landed = (store["phase"] > 0.5) & (store["phase"] < 1.5) & (obs_data.xpos[self.ee_body_id][2] - self.Z_HOLD < self.LANDED_DZ)
         store["visited"] = jnp.where(landed, self._mark(store["visited"], xy, centre, R - self.CRUST), store["visited"])
+        store["visited_outer"] = jnp.where(landed, self._mark_outer(store["visited_outer"], xy, centre, R), store["visited_outer"])
         # natural end: standing still on the pizza for STILL_STEPS steps lifts the tool off (scripted, like the touchdown)
         still = landed & (jnp.linalg.norm(jnp.clip(action, -1.0, 1.0)) < self.STILL_ACT)
         store["still_steps"] = jnp.where(still, store["still_steps"] + 1, 0.0)
-        lift = landed & (store["still_steps"] >= self.STILL_STEPS)
+        lift = landed & (store["still_steps"] >= self.STILL_STEPS) & (self.task_mode == "lift")   # flat: no lift-off
         store["lift_step"] = jnp.where(lift, store["episode_length"].astype(jnp.float32), store["lift_step"])
         store["phase"] = jnp.where(lift, 2.0, store["phase"])
         coverage = jnp.mean(store["visited"])
@@ -294,14 +378,18 @@ class PizzaSpreadDR:
 
         is_success = (coverage >= self.success_threshold).astype(jnp.float32)
         reward = jnp.nan_to_num(10.0 * coverage - 5.0 * off_pizza * landed - 0.001 * jnp.sum(jnp.square(action)), nan=0.0, posinf=0.0, neginf=-10.0)
-        terminated = (is_success > 0.5) & self.end_on_success
+        left_pizza = jnp.any(store["visited_outer"][self.N_ANG:] > 0.5) & self.off_pizza_terminates
+        still_end = landed & (store["still_steps"] >= self.STILL_STEPS) & self.FLAT_END_ON_STILL   # flat: stood still while spreading
+        terminated = ((is_success > 0.5) & self.end_on_success) | left_pizza | still_end
         diverged = jnp.any(jnp.isnan(data.qpos)) | jnp.any(jnp.isnan(data.qvel))
         beyond = landed & (off_pizza > self.wander_margin)   # wandering off only counts once spreading
         store["wander_steps"] = jnp.where(beyond, store["wander_steps"] + 1, 0.0)
         wandered_off = store["wander_steps"] >= self.wander_hold_s * self.CONTROL_FREQ
+        store["wandered_ever"] = jnp.maximum(store["wandered_ever"], wandered_off.astype(jnp.float32))   # eval runs on past a wander: log whether it ever happened
         store["off_steps"] += (landed & (off_pizza > 0.0)).astype(jnp.float32)
         at_horizon = store["episode_length"] >= self.horizon
-        truncated = at_horizon | diverged | wandered_off
+        # eval episodes run to the end even off the pizza (one deterministic eval episode would otherwise show nothing after a wander); training keeps the cut
+        truncated = at_horizon | diverged | (wandered_off & (store["eval"] < 0.5))
         done = terminated | truncated
 
         state.info.update({"env_info/coverage": coverage, "env_info/radius": r / R, "env_info/off_pizza": off_pizza,
@@ -314,13 +402,15 @@ class PizzaSpreadDR:
             state.info[k] = jnp.where(log_done, v, state.info[k])
         for k, v in (("rollout/is_success", is_success), ("rollout/task_err", 1.0 - coverage),
                      ("rollout/coverage", coverage), ("rollout/diverged", diverged.astype(jnp.float32)),
-                     ("rollout/wandered_off", wandered_off.astype(jnp.float32)), ("rollout/touchdown_step", store["touchdown_step"]), ("rollout/lift_step", store["lift_step"]),
+                     ("rollout/wandered_off", store["wandered_ever"]), ("rollout/left_pizza", left_pizza.astype(jnp.float32)), ("rollout/still_end", still_end.astype(jnp.float32)), ("rollout/touchdown_step", store["touchdown_step"]), ("rollout/lift_step", store["lift_step"]),
                      ("rollout/off_pizza_frac", store["off_steps"] / jnp.maximum(store["episode_length"], 1)),
                      # honest finish metrics: success not ending by wandering off, the expert's ending (lifted with the coverage target), lengths of all episodes
                      ("rollout/success_clean", is_success * (1.0 - wandered_off.astype(jnp.float32))),
                      ("rollout/clean_finish", is_success * (store["phase"] > 1.5).astype(jnp.float32)),
                      ("rollout/lifted", (store["phase"] > 1.5).astype(jnp.float32)),
-                     ("rollout/episode_length_all", store["episode_length"].astype(jnp.float32))):
+                     ("rollout/episode_length_all", store["episode_length"].astype(jnp.float32)),
+                     # task score for choosing best.model (higher is better): final sauce coverage, 0 if the simulation diverged (leaving the pizza no longer zeroes it)
+                     ("rollout/task_score", coverage * (1.0 - diverged.astype(jnp.float32)))):
             state.info[k] = jnp.where(done, v, state.info[k])
         state.info["rollout/coverage_at_wander"] = jnp.where(done & wandered_off, coverage, state.info["rollout/coverage_at_wander"])
 

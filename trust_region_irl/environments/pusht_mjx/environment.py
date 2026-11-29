@@ -36,6 +36,7 @@ def _select_state(pred, a, b):
         return y if name in _WARP_SHARED else jnp.where(pred, x, y)
     return jax.tree_util.tree_map_with_path(sel, a, b)
 import mujoco.mjx._src.support as mjx_support
+import mujoco.mjx._src.math as mjx_math
 from scipy.spatial.transform import Rotation as R
 
 from trust_region_irl.environments.pusht_mjx.state import State
@@ -114,9 +115,9 @@ class PushT:
     # Singularity Threshold to truncate if the eigenvalue is lesser
     SINGULARITY_THRESHOLD = 0.05
 
-    def __init__(self, render, horizon=250, reward_style="dense",
+    def __init__(self, render, horizon=250, reward_style="mtp_cost",
                  success_threshold=0.1, feature_fn="base", random_TPos = False,
-                 impl="jax", nr_envs=64, contacts_per_env=64, ls_iterations=None):
+                 impl="jax", nr_envs=64, contacts_per_env=64, ls_iterations=None, friction=0.0):
         self.random_TPos = random_TPos
         self.horizon = horizon
         self.reward_style = reward_style
@@ -125,6 +126,12 @@ class PushT:
 
         xml_path = (Path(__file__).resolve().parent / "data" / "scene_mjx_free.xml").as_posix()
         self.mj_model = mujoco.MjModel.from_xml_path(xml_path)
+        # friction > 0: the T-block and table sliding friction (XML: block 0.5, table 0.6; MuJoCo uses the larger of the two
+        # geoms, so both are set). 0 = keep the XML values. The paper's transfer runs use 0.05 (slippery: the source policy drops from 86% to 43% success)
+        self.friction = float(friction)
+        if self.friction > 0:
+            for name in ("bottom", "top", "ground"):
+                self.mj_model.geom_friction[mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_GEOM, name), 0] = self.friction
         self.mj_model.opt.solver = mujoco.mjtSolver.mjSOL_NEWTON
         self.mj_data = mujoco.MjData(self.mj_model)
         self.impl = impl   # MJX backend: "jax" (jax.numpy physics) or "warp" (MuJoCo Warp kernels, MuJoCo >= 3.6 for rendering too)
@@ -157,6 +164,10 @@ class PushT:
         self.ee_body_id = self.mj_model.body("ee_frame").id
         self.block_body_id = self.mj_model.body("block").id
         self.goal_body_id = self.mj_model.body("goal").id
+        # MTP cost terms (reward_style "mtp_cost"): the expert planner's sensors are body framepos/framequat, i.e. the inertial frames
+        self.block_iquat = jnp.array(self.mj_model.body_iquat[self.block_body_id], dtype=jnp.float32)
+        self.goal_iquat = jnp.array(self.mj_model.body_iquat[self.goal_body_id], dtype=jnp.float32)
+        self.t_site_ids = jnp.array([self.mj_model.site(n).id for n in ("T_1", "T_2", "T_3")])
         arm_joint_ids = [self.mj_model.joint(n).id for n in ARM_JOINT_NAMES]
         self.arm_qadr = jnp.array(self.mj_model.jnt_qposadr[arm_joint_ids])   # qpos addr (7,)
         self.arm_dofadr = jnp.array(self.mj_model.jnt_dofadr[arm_joint_ids])  # dof addr (7,)
@@ -191,8 +202,8 @@ class PushT:
             shape=(2,), dtype=jnp.float32)
         self.single_observation_space = BoxSpace(
             low=-jnp.inf, high=jnp.inf, shape=(24,), dtype=jnp.float32)
-        # obs = block pos (3), block quat (4), ee pos rel goal (3), arm joint pos (7) and vel (7); the embodiment-free reward sees the first 10
-        self.encoder_input_indices = tuple(range(0, 10))
+        # obs = block pos (3), block quat (4), ee pos rel goal (3), arm joint pos (7) and vel (7); the reward sees the T's pose only (the first 7), as Mohammed's PushT runs (byol-task-based-observation); paper decision 2026-11-29
+        self.encoder_input_indices = tuple(range(0, 7))
         if self.feature_fn == "state_action":
             feature_dim = self.single_observation_space.shape[0] + self.single_action_space.shape[0]
         elif self.feature_fn == "base":
@@ -317,6 +328,7 @@ class PushT:
             "rollout/episode_return": 0.0,
             "rollout/episode_length": 0,
             "rollout/is_success": 0.0,
+            "rollout/task_score": 0.0,
             "env_info/pos_err": 0.0,
             "env_info/orient_err": 0.0,
             "env_info/success_step_rate": 0.0,
@@ -478,6 +490,8 @@ class PushT:
         state.info["rollout/episode_return"] = jnp.where(log_done, state.info_episode_store["episode_return"], state.info["rollout/episode_return"])
         state.info["rollout/episode_length"] = jnp.where(log_done, state.info_episode_store["episode_length"], state.info["rollout/episode_length"])
         state.info["rollout/is_success"] = jnp.where(log_done, terminated.astype(jnp.float32), state.info["rollout/is_success"])
+        # task score for choosing best.model (higher is better): success, ties broken by the final position + orientation error (m + rad)
+        state.info["rollout/task_score"] = jnp.where(log_done, terminated.astype(jnp.float32) - 0.1 * (r_info["env_info/pos_err"] + r_info["env_info/orient_err"]), state.info["rollout/task_score"])
 
         def when_done(_):
             start_state = self._reset(state)
@@ -527,6 +541,18 @@ class PushT:
         orn_err = jnp.clip(jnp.nan_to_num(orn_err, nan=jnp.pi, posinf=jnp.pi), 0.0, jnp.pi)
         return pos_err, orn_err
 
+    def mtp_cost(self, data):
+        """MTP's running cost for PushT (hydrax pusht_franka_eval.py, block_type "free", reward_path "error"), from the same sensors:
+        30 |block - goal| + 3 * rotation angle(block, goal) + 0.005 * sum_i |ee - T_i|, with body framepos/framequat = inertial frames."""
+        pos_cost = jnp.linalg.norm(data.xipos[self.block_body_id] - data.xipos[self.goal_body_id])
+        block_q = mjx_math.quat_mul(data.xquat[self.block_body_id], self.block_iquat)
+        goal_q = mjx_math.quat_mul(data.xquat[self.goal_body_id], self.goal_iquat)
+        block_q = jnp.where(block_q[0] < 0, -block_q, block_q)
+        goal_q = jnp.where(goal_q[0] < 0, -goal_q, goal_q)
+        orient_cost = jnp.linalg.norm(mjx_math.quat_sub(block_q, goal_q))
+        ee_block_cost = jnp.sum(jnp.linalg.norm(data.xipos[self.ee_body_id][None] - data.site_xpos[self.t_site_ids], axis=-1))
+        return 30.0 * pos_cost + 3.0 * orient_cost + 0.005 * ee_block_cost
+
     def get_reward(self, data, action, success_threshold):
         # success_threshold comes from the state (not self.success_threshold), so the training loop can change it
         pos_err, orn_err = self._goal_errors(data)
@@ -535,13 +561,18 @@ class PushT:
         reward_dist = -pos_err
         reward_orient = -orn_err
         reward_ctrl = -jnp.sum(jnp.square(action))
-        if self.reward_style == "sparse":
+        if self.reward_style == "mtp_cost":   # paper: the return is the negative of the expert planner's (MTP) cost
+            reward = -self.mtp_cost(data)
+        elif self.reward_style == "sparse":
             reward = jnp.where(is_success > 0.5, 1.0, 0.0)
         else:
             reward = -(pos_err + orn_err)
         # explicit bounded neginf (default is ~-3.4e38) so a future reward-sign
         # change can't reintroduce a huge-negative leak into the critic
-        reward = jnp.nan_to_num(reward, nan=0.0, posinf=0.0, neginf=-10.0)
+        if self.reward_style == "mtp_cost":   # a diverged (NaN) state gets a large cost, not 0
+            reward = jnp.nan_to_num(reward, nan=-1000.0, posinf=0.0, neginf=-1000.0)
+        else:
+            reward = jnp.nan_to_num(reward, nan=0.0, posinf=0.0, neginf=-10.0)
 
         info = {
             "env_info/pos_err": pos_err,
