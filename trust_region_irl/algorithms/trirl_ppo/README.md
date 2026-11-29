@@ -7,19 +7,12 @@ On how the algorithms works, refer to the [Resources](#resources) section.
 ## RL-X implementation
 
 **Dataset**
-- Hosted on HuggingFace https://huggingface.co/datasets/anishdiwan/trirl_dataset.
-```bash
-# Make sure git-xet is installed (https://hf.co/docs/hub/git-xet)
-curl -sSfL https://hf.co/git-xet/install.sh | sh
-
-# Place in the top level directory .../RL-X/
-git clone https://huggingface.co/datasets/anishdiwan/trirl_dataset
-```
+- The expert demonstrations go into `trirl_dataset/rl_expert/` in this repository (see `docs/install.md`, "Demonstrations").
 
 **Implementation Details**
 - Based on the PPO-Clip version: Clipping the ratio of the new and old policy
 - The hyperparameters and network architecture for the ```flax_full_jit``` version are tuned for strong performance on many parallel environments for mujoco benchmark environments
-- The reward correction evaluates the discriminator buffer in chunks, so that only ```chunk_size``` discriminators are held on the device at a time. The default of 10 is chosen to fit on a small GPU. It is purely a memory-for-speed trade-off and does not change the computed reward, so on a GPU with more memory a larger ```chunk_size``` can be used to run the correction in fewer passes.
+- The reward correction evaluates the discriminator buffer in chunks, so that only ```chunk_size``` discriminators are held on the device at a time. The default of 2 fits the 4096 x 128 batches on a 24 GB GPU (10 needs about 10.7 GB for the correction alone). It is purely a memory-for-speed trade-off and does not change the computed reward, so on a GPU with more memory a larger ```chunk_size``` can be used to run the correction in fewer passes.
 
 **Supported frameworks**
 

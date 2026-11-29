@@ -1,13 +1,13 @@
 # Using this codebase
 
 This document covers the environments, algorithms and scripts added on top of the paper release: the robot tasks
-PushT, pizza spreading and ball balancing on the FR3, TRIRL with SPR reward features (`trirl_ppo_spr`), the MuJoCo
+PushT, pizza spreading and ball balancing on the FR3, SPIRL (TRIRL with self-predictive representations, `spirl`; formerly `trirl_ppo_spr`), the MuJoCo
 Warp backend, PPO on learned rewards, and the evaluation tools. It explains what every parameter means and how to run
 each part. Installation is in [install.md](install.md).
 
 - [How a run is put together](#how-a-run-is-put-together)
 - [Environments](#environments): [PushT](#pusht-pusht_mjx), [pizza](#pizza-spreading-pizza_dr_mjx), [ball balancing](#ball-balancing-balance_fr3_mjx)
-- [Algorithms](#algorithms): [TRIRL-SPR](#trirl-with-spr-reward-features-trirl_ppo_sprflax_full_jit), [PPO on a learned reward](#ppo-on-a-learned-reward-retraining), [PPO baseline](#ppo-baseline-ppo_bestflax_full_jit)
+- [Algorithms](#algorithms): [SPIRL](#spirl-trirl-with-self-predictive-representations-spirlflax_full_jit), [PPO on a learned reward](#ppo-on-a-learned-reward-retraining), [PPO baseline](#ppo-baseline-ppo_bestflax_full_jit)
 - [Runner options](#runner-options)
 - [Running on a Slurm cluster](#running-on-a-slurm-cluster)
 - [Expert data](#expert-data)
@@ -25,7 +25,7 @@ Run from the `experiments` folder, since dataset paths are relative to it.
 ```bash
 cd experiments
 python experiment.py \
-  --algorithm.name=trirl_ppo_spr.flax_full_jit --algorithm.data_path=../trirl_dataset/rl_expert/balance_fr3_varied_300.npz \
+  --algorithm.name=spirl.flax_full_jit --algorithm.data_path=../trirl_dataset/rl_expert/balance_fr3_varied_300.npz \
   --algorithm.reward_type=byol-embodiment-free --algorithm.total_timesteps=500e6 \
   --environment.name=balance_fr3_mjx --environment.impl=warp --environment.nr_envs=4096 --environment.seed=0 \
   --runner.mode=train --runner.save_model=True --runner.track_console=True
@@ -65,12 +65,12 @@ and velocities (7). The reward input of `byol-embodiment-free` is the first 10 e
 | `feature_fn` | base | hand-designed reward features for the feature-based algorithms (`base`, `base_rbf`, `base_without_ctrl`, `pos_ort`, `state_action`); not used by the BYOL reward types |
 | `random_TPos` | False | random start pose of the T instead of the fixed presets |
 | `success_threshold` | 0.05 | success when both position and orientation error are below this (without the curriculum) |
-| `curriculum_success` | False | lower the success threshold during training (trirl_ppo_spr) |
+| `curriculum_success` | False | lower the success threshold during training (spirl) |
 | `success_threshold_values` | 0.5,0.25,0.1,0.05 | the thresholds of the curriculum |
 | `success_threshold_fractions` | 0.2,0.2,0.2,0.4 | the share of training each threshold lasts (must sum to 1) |
 | `render`, `device`, `copy_train_env_for_eval` | False, gpu, True | viewer on/off, JAX device, use the training env for evaluation |
 
-PushT runs with SPR rewards should use `--environment.curriculum_success=True`.
+The paper runs use no curriculum (`curriculum_success=False`, the default).
 
 ### Pizza spreading (`pizza_dr_mjx`)
 
@@ -138,7 +138,10 @@ The five dynamics options default to BaMPC's task and are meant for testing how 
 
 ## Algorithms
 
-### TRIRL with SPR reward features (`trirl_ppo_spr.flax_full_jit`)
+### SPIRL: TRIRL with self-predictive representations (`spirl.flax_full_jit`)
+
+`spirl` is the paper's name for TRIRL with SPR reward features; `trirl_ppo_spr` holds the same code under the old name,
+kept so earlier checkpoints still load.
 
 TRIRL with a PPO learner, where the reward is linear in features from a self-predictive (BYOL-style) encoder trained
 together with the discriminator. Before TRIRL starts, the encoder is pretrained on its own for `pretrain_env_steps`.
@@ -191,7 +194,6 @@ trust-region step) and updates the policy with PPO under a trust-region term.
 | Parameter | Default | Meaning |
 |---|---|---|
 | `retraining` | False | with `--runner.mode=test` and a loaded model: train a new PPO policy on the frozen learned reward (below) |
-| `curriculum_learning` | False | in retraining, follow the reward of every TRIRL iteration (from `theta_matrix.npy`) instead of only the final one |
 
 Settings used for the 500M pizza and ball-balancing runs:
 ```
@@ -213,7 +215,7 @@ can be used on changed dynamics.
 
 ```bash
 cd experiments
-python experiment.py --algorithm.name=trirl_ppo_spr.flax_full_jit --algorithm.retraining=True --algorithm.total_timesteps=500e6 \
+python experiment.py --algorithm.name=spirl.flax_full_jit --algorithm.retraining=True --algorithm.total_timesteps=400e6 \
   --environment.name=balance_fr3_mjx --environment.impl=warp --environment.nr_envs=4096 --environment.tilt_gain_scale=0.5 \
   --runner.mode=test --runner.load_model=runs/<project>/<exp>/<run>/models/latest.model.zip \
   --runner.project_name=<project> --runner.exp_name=ppo_retrain --runner.run_name=<run>
@@ -273,8 +275,9 @@ The `#SBATCH` lines (partition `main`, excluded node) are for the IAS cluster; c
 ## Expert data
 
 Expert datasets are `.npz` files with `states`, `actions`, `next_states`, `rewards` and `absorbing` (1 on the last step of
-each demo), stored demo after demo, plus `episode_lengths` and `demo_meta`. The PushT and paper datasets come from the
-HuggingFace dataset; the pizza and ball-balancing ones are generated:
+each demo), stored demo after demo, plus `episode_lengths` and `demo_meta`, in `trirl_dataset/rl_expert/`. The paper's
+demonstration files are shared through the team's Google Drive folder (docs/team_launch.md); the pizza and ball-balancing
+ones are generated:
 
 **Pizza** (synthetic spirals, played through the environment itself):
 ```bash
@@ -335,7 +338,8 @@ The question: does a reward learned with TRIRL on one robot setup still produce 
 ```
 trust_region_irl/
   algorithms/
-    trirl_ppo_spr/        TRIRL with SPR (BYOL multi-step) reward features
+    spirl/                SPIRL: TRIRL with self-predictive (SPR, BYOL multi-step) reward features
+    trirl_ppo_spr/        the same code under its old name (earlier checkpoints)
     ppo_retraining/       PPO on a frozen learned reward (used by retraining mode)
     ppo_best/             RL-X PPO that keeps best.model (true-reward baseline)
     ...                   the paper's algorithms and baselines

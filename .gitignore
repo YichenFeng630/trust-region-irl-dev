@@ -25,3 +25,7 @@ experiments/evaluate_models_byol_s.sh
 experiments/run_exp_byol.bash
 
 BYOL_CHANGES.md
+
+# local run outputs of the sweep / paper launchers
+sweeps/
+scripts/paper/jobs_*.tsv
