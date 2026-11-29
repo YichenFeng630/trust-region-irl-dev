@@ -12,7 +12,6 @@ trust_region_irl/algorithms/trirl_discrete/outputs/
 .idea
 trust_region_irl/environments/pusht_mjx/BUG_REPORT.txt
 bugs_report.txt
-experiments/run_experiment.sh
 experiments/vis_expert_data.py
 experiments/plot_reward.py
 experiments/view_model.sh
@@ -29,3 +28,8 @@ BYOL_CHANGES.md
 # local run outputs of the sweep / paper launchers
 sweeps/
 scripts/paper/jobs_*.tsv
+
+# Claude Code local files
+.claude/
+CLAUDE.md
+CLAUDE.local.md
