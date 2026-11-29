@@ -12,8 +12,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))   # repository root
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import jax
+import jax.numpy as jnp
 
 from plot_rewards import load_checkpoint   # noqa: F401  (re-exported for the task evaluators)
+
+# Diffusion Policy samples its actions (no mean action): its noise comes from this seed, the same for every checkpoint, so a
+# DP evaluation is reproducible. Override with the environment variable DP_EVAL_SEED (e.g. to average pizza over several keys).
+DP_EVAL_SEED = int(os.environ.get("DP_EVAL_SEED", "0"))
 
 
 def find_checkpoint(models_dir, name):
@@ -68,4 +73,28 @@ def make_policy_step(env, config, policy_params):
     def step(state):
         action_mean, _ = policy.apply(policy_params, state.next_observation)
         return env.step(state, get_processed_action(action_mean))
+    return step
+
+
+def make_checkpoint_step(env, config, ckpt):
+    """make_policy_step for any checkpoint. Diffusion Policy: closed-loop action chunks (DPActor, as in its training-time
+    evaluation), with the observation history and the current chunk kept between calls; the first call starts the episode.
+    Every other algorithm: make_policy_step with the checkpoint's policy parameters (unchanged)."""
+    if not config["name"].startswith("diffusion_policy"):
+        return make_policy_step(env, config, ckpt["policy"]["params"])
+    from trust_region_irl.algorithms.diffusion_policy.flax_full_jit.actor import DPActor
+    actor, params = DPActor.from_checkpoint(ckpt, config, env.single_action_space.shape[0])
+
+    @jax.jit
+    def dp_step(params, actor_state, state, t):
+        action, actor_state = actor.act(params, actor_state, state.next_observation, t, state.terminated | state.truncated)
+        return env.step(state, action), actor_state
+
+    carry = {}
+    def step(state):
+        if not carry:
+            carry.update(t=0, actor_state=actor.init(state.next_observation, jax.random.fold_in(jax.random.PRNGKey(DP_EVAL_SEED), 1)))
+        state, carry["actor_state"] = dp_step(params, carry["actor_state"], state, jnp.asarray(carry["t"], jnp.int32))
+        carry["t"] += 1
+        return state
     return step
