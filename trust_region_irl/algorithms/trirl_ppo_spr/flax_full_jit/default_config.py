@@ -8,7 +8,7 @@ def get_config(algorithm_name):
 
     config.device = "gpu"  # cpu, gpu
     config.nr_parallel_seeds = 1
-    config.total_timesteps = 300e6      # paper protocol (docs/paper_experiments.md): TRIRL training 300M env steps for every task
+    config.total_timesteps = 400e6      # paper protocol (docs/paper_experiments.md): IRL training 400M env steps for every task and algorithm (old name of spirl)
     config.learning_rate = 4e-4
     config.anneal_learning_rate = True
     config.nr_steps = 128
