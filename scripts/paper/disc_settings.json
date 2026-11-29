@@ -1,0 +1,44 @@
+{
+ "pusht": {
+  "airl": {
+   "nr_disc_steps": 10240,
+   "learning_rate_disc": 0.0001
+  },
+  "trirl": {
+   "nr_disc_steps": 10240,
+   "learning_rate_disc": 0.0001
+  },
+  "spirl": {
+   "nr_disc_steps": 10240,
+   "learning_rate_disc": 0.0001
+  }
+ },
+ "pizza": {
+  "airl": {
+   "nr_disc_steps": 10240,
+   "learning_rate_disc": 0.0001
+  },
+  "trirl": {
+   "nr_disc_steps": 10240,
+   "learning_rate_disc": 0.0001
+  },
+  "spirl": {
+   "nr_disc_steps": 10240,
+   "learning_rate_disc": 0.0001
+  }
+ },
+ "balance": {
+  "airl": {
+   "nr_disc_steps": 10240,
+   "learning_rate_disc": 0.0001
+  },
+  "trirl": {
+   "nr_disc_steps": 10240,
+   "learning_rate_disc": 0.0001
+  },
+  "spirl": {
+   "nr_disc_steps": 10240,
+   "learning_rate_disc": 0.0001
+  }
+ }
+}

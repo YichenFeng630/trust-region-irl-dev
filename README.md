@@ -16,6 +16,9 @@ transferred. The paper's own setup is kept at the `icml26` tag.
   model and IK; optional dynamics changes (ball mass, IK gains) for transfer tests.
 
 **Learning**
+- `spirl` (SPIRL: TRIRL with self-predictive representations; the paper's method): TRIRL with a PPO learner whose reward is
+  linear in features from a self-predictive (SPR / BYOL, multi-step) encoder. `trirl_ppo_spr` is the same code under its old
+  name, kept to load earlier checkpoints.
 - `trirl_ppo_spr`: TRIRL with a PPO learner whose reward is linear in features from a self-predictive (SPR / BYOL,
   multi-step) encoder trained alongside the discriminator. `reward_type=byol-embodiment-free` keeps the arm joints out
   of the reward, so it describes the task rather than the robot.
@@ -31,7 +34,7 @@ transferred. The paper's own setup is kept at the `icml26` tag.
 ## Install
 
 ```bash
-./install.sh        # conda env trirl_warp36: MuJoCo 3.6 + Warp, JAX 0.7.1 (CUDA 12), RL-X, this package, the dataset
+./install.sh        # conda env trirl_warp36: MuJoCo 3.6 + Warp, JAX 0.7.1 (CUDA 12), RL-X, this package, empty trirl_dataset/rl_expert
 ```
 Manual steps are in [docs/install.md](docs/install.md). The pizza and ball-balancing demonstrations are generated with
 the scripts in `scripts/` (see [docs/usage.md](docs/usage.md#expert-data)).
@@ -40,7 +43,7 @@ the scripts in `scripts/` (see [docs/usage.md](docs/usage.md#expert-data)).
 
 ```bash
 cd experiments
-python experiment.py --algorithm.name=trirl_ppo_spr.flax_full_jit \
+python experiment.py --algorithm.name=spirl.flax_full_jit \
   --algorithm.data_path=../trirl_dataset/rl_expert/balance_fr3_varied_300.npz \
   --algorithm.reward_type=byol-embodiment-free --algorithm.total_timesteps=500e6 \
   --environment.name=balance_fr3_mjx --environment.impl=warp --environment.nr_envs=4096 \
