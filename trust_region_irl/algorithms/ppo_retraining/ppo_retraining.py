@@ -143,7 +143,7 @@ class PPO_RETRAINING:
                         processed_action = self.get_processed_action(action)
                         value = self.critic.apply(critic_state.params, observation).squeeze(-1)
                         env_state = self.train_env.step(env_state, processed_action)
-                        transition = (observation, env_state.actual_next_observation, action, env_state.reward, value, env_state.terminated, log_prob, env_state.info)
+                        transition = (observation, env_state.actual_next_observation, action, env_state.reward, value, env_state.terminated, log_prob, env_state.info, env_state.terminated | env_state.truncated)
 
                         if self.render:
                             def render(env_state):
@@ -155,7 +155,7 @@ class PPO_RETRAINING:
 
                     single_rollout_carry, batch = jax.lax.scan(single_rollout, learning_iteration_carry, None, self.nr_steps)
                     policy_state, critic_state, env_state, key = single_rollout_carry
-                    states, next_states, actions, rewards, values, terminations, log_probs, infos = batch
+                    states, next_states, actions, rewards, values, terminations, log_probs, infos, dones = batch
 
                     # Use learnt reward
                     rewards = self.reward_function(states, actions, next_states, terminations, log_probs)
@@ -165,7 +165,7 @@ class PPO_RETRAINING:
                     def calculate_gae_advantages(critic_state, next_states, rewards, values, terminations):
                         def compute_advantages(carry, t):
                             prev_advantage = carry[0]
-                            advantage = delta[t] + self.gamma * self.gae_lambda * (1 - terminations[t]) * prev_advantage
+                            advantage = delta[t] + self.gamma * self.gae_lambda * (1 - dones[t]) * prev_advantage   # stop at every episode end (terminated or truncated): after it the env has reset
                             return (advantage,), advantage
 
                         next_values = self.critic.apply(critic_state.params, next_states).squeeze(-1)

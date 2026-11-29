@@ -13,6 +13,7 @@ from flax.training import orbax_utils
 import orbax.checkpoint
 import optax
 import wandb
+from trust_region_irl.hidden_metrics import hidden
 
 from trust_region_irl.algorithms.trirl_ppo.flax_full_jit.general_properties import GeneralProperties
 from trust_region_irl.algorithms.trirl_ppo.flax_full_jit.policy import get_policy
@@ -34,6 +35,9 @@ class TRIRL_PPO:
 
         self.save_model = config.runner.save_model
         self.save_path = os.path.join(run_path, "models")
+        self.save_every_env_steps = int(float(config.algorithm.get("save_every_env_steps", 0)))   # > 0: also keep a checkpoint every this many env steps (step_<M>M.model)
+        self.best_model_file_name = "best.model"
+        self.best_eval_score = -np.inf
         self.track_console = config.runner.track_console
         self.track_tb = config.runner.track_tb
         self.track_wandb = config.runner.track_wandb
@@ -66,10 +70,15 @@ class TRIRL_PPO:
         self.os_shape = self.train_env.single_observation_space.shape
         self.as_shape = self.train_env.single_action_space.shape
         self.horizon = self.train_env.horizon
+        self.nr_eval_envs = getattr(self.eval_env, "eval_nr_envs", None) or self.nr_envs   # a deterministic eval env (fixed pizza) needs one episode, not nr_envs identical ones
 
         # TRIRL Attributes
         self.data_path = config.algorithm.data_path
         self.nr_epochs_disc = config.algorithm.nr_epochs_disc
+        self.nr_disc_steps = int(config.algorithm.get("nr_disc_steps", -1))   # > 0: this many discriminator gradient steps per iteration (each on a fresh minibatch); <= 0: nr_epochs_disc passes over the batch
+        self.disc_steps_per_update = self.nr_disc_steps if self.nr_disc_steps > 0 else self.nr_epochs_disc * (self.batch_size // config.algorithm.minibatch_size)
+        if self.disc_steps_per_update > self.nr_epochs_disc * (self.batch_size // config.algorithm.minibatch_size):
+            raise ValueError("nr_disc_steps must not exceed nr_epochs_disc * (batch size // minibatch size)")
         self.learning_rate_disc = config.algorithm.learning_rate_disc
         self.env_reward_frac = config.algorithm.env_reward_frac
         self.handle_absorbing_states = config.algorithm.handle_absorbing_states
@@ -83,6 +92,7 @@ class TRIRL_PPO:
         self.const_eta = config.algorithm.const_eta
         self.maximum_eta = True
         self.chunk_size = config.algorithm.chunk_size
+        self.retraining = config.algorithm.get("retraining", False)   # test mode: PPO from scratch on the frozen corrected reward of the loaded checkpoint
         self.reward_fn_approximator = config.algorithm.reward_fn_approximator
         self.nr_epochs_rew = config.algorithm.nr_epochs_rew
         self.learning_rate_reward_fn = config.algorithm.learning_rate_reward_fn
@@ -117,7 +127,7 @@ class TRIRL_PPO:
             return self.learning_rate * fraction
 
         def linear_schedule_disc(count):
-            fraction = 1.0 - (count // (self.nr_minibatches * self.nr_epochs_disc)) / self.nr_updates
+            fraction = 1.0 - (count // self.disc_steps_per_update) / self.nr_updates
             return self.learning_rate_disc * fraction
 
         learning_rate = linear_schedule if self.anneal_learning_rate else self.learning_rate
@@ -171,7 +181,7 @@ class TRIRL_PPO:
         self.etas_buffer = EtasBuffer.create(jnp.ones((self.nr_steps, self.nr_envs)), self.disc_buffer_capacity-1)
 
         if self.save_model:
-            os.makedirs(self.save_path)
+            os.makedirs(self.save_path, exist_ok=True)   # a rerun under the same run name (e.g. after a failed attempt) reuses the folder
             self.latest_model_file_name = "latest.model"
             self.latest_model_checkpointer = orbax.checkpoint.PyTreeCheckpointer()
 
@@ -228,7 +238,7 @@ class TRIRL_PPO:
                         action_logstd = jnp.repeat(action_logstd[None, :], action_mean.shape[0], axis=0)
 
                         env_state = self.train_env.step(env_state, processed_action)
-                        transition = (observation, env_state.actual_next_observation, action, env_state.reward, value, env_state.terminated, log_prob, action_mean, action_logstd, env_state.info)
+                        transition = (observation, env_state.actual_next_observation, action, env_state.reward, value, env_state.terminated, log_prob, action_mean, action_logstd, env_state.info, env_state.terminated | env_state.truncated)
 
                         if self.render:
                             def render(env_state):
@@ -240,7 +250,7 @@ class TRIRL_PPO:
 
                     single_rollout_carry, batch = jax.lax.scan(single_rollout, (policy_state, critic_state, env_state, key), None, self.nr_steps)
                     policy_state, critic_state, env_state, key = single_rollout_carry
-                    states, next_states, actions, rewards, values, terminations, log_probs, old_action_means, old_action_logstd, infos = batch
+                    states, next_states, actions, rewards, values, terminations, log_probs, old_action_means, old_action_logstd, infos, dones = batch
 
                     """ TRIRL Components """
                     # Update discriminator
@@ -296,6 +306,7 @@ class TRIRL_PPO:
                     batch_indices_disc = jax.random.permutation(subkey, batch_indices_disc, axis=1, independent=True)
                     batch_indices_disc = batch_indices_disc[:, :self.nr_minibatches * self.minibatch_size]
                     batch_indices_disc = batch_indices_disc.reshape((self.nr_epochs_disc * self.nr_minibatches, self.minibatch_size))
+                    batch_indices_disc = batch_indices_disc[:self.disc_steps_per_update]   # all of them unless nr_disc_steps > 0
 
                     def trirl_minibatch_update(carry, minibatch_indices_disc):
 
@@ -451,7 +462,7 @@ class TRIRL_PPO:
                     def calculate_gae_advantages(critic_state, next_states, rewards, values, terminations):
                         def compute_advantages(carry, t):
                             prev_advantage = carry[0]
-                            advantage = delta[t] + self.gamma * self.gae_lambda * (1 - terminations[t]) * prev_advantage
+                            advantage = delta[t] + self.gamma * self.gae_lambda * (1 - dones[t]) * prev_advantage   # stop at every episode end (terminated or truncated): after it the env has reset
                             return (advantage,), advantage
 
                         next_values = self.critic.apply(critic_state.params, next_states).squeeze(-1)
@@ -468,7 +479,7 @@ class TRIRL_PPO:
                         """
                         def compute_advantages(carry, t):
                             prev_advantage = carry[0]
-                            advantage = delta[t] + self.gamma * self.gae_lambda * (1 - terminations[t]) * prev_advantage
+                            advantage = delta[t] + self.gamma * self.gae_lambda * (1 - dones[t]) * prev_advantage   # stop at every episode end (terminated or truncated): after it the env has reset
                             return (advantage,), advantage
 
                         next_values = self.critic.apply(critic_state.params, next_states).squeeze(-1)
@@ -656,7 +667,7 @@ class TRIRL_PPO:
                         return (policy_state, eval_env_state), None
 
                     key, reset_key = jax.random.split(key)
-                    reset_keys = jax.random.split(reset_key, self.nr_envs)
+                    reset_keys = jax.random.split(reset_key, self.nr_eval_envs)
                     eval_env_state = self.eval_env.reset(reset_keys, True)
                     single_eval_rollout_carry, _ = jax.lax.scan(single_eval_rollout, (policy_state, eval_env_state), jnp.arange(self.horizon))
                     _, eval_env_state = single_eval_rollout_carry
@@ -665,6 +676,14 @@ class TRIRL_PPO:
                         "eval/episode_return": jnp.mean(eval_env_state.info["rollout/episode_return"]),
                         "eval/episode_length": jnp.mean(eval_env_state.info["rollout/episode_length"]),
                     }
+
+                    if "rollout/is_success" in eval_env_state.info:
+                        eval_metrics["eval/is_success"] = jnp.mean(eval_env_state.info["rollout/is_success"])
+                    if "rollout/task_score" in eval_env_state.info:   # the env's task score (higher is better); best.model is chosen by it
+                        eval_metrics["eval/task_score"] = jnp.mean(eval_env_state.info["rollout/task_score"])
+                    for name in ("coverage", "off_pizza_frac", "wandered_off"):   # pizza: spreading details of the eval episode
+                        if f"rollout/{name}" in eval_env_state.info:
+                            eval_metrics[f"eval/{name}"] = jnp.mean(eval_env_state.info[f"rollout/{name}"])
 
                     def callback(metrics_and_global_step):
                         metrics, combined_learning_iteration_step = metrics_and_global_step
@@ -680,9 +699,10 @@ class TRIRL_PPO:
 
                 # Saving
                 if self.save_model:
-                    def save_with_check(policy_state, critic_state, discriminator_state, reward_fn_state, disc_buffer, etas_buffer):
-                        self.save(policy_state, critic_state, discriminator_state, reward_fn_state, disc_buffer, etas_buffer)
-                    jax.debug.callback(save_with_check, policy_state, critic_state, discriminator_state, reward_fn_state, disc_buffer, etas_buffer)
+                    eval_score = (eval_metrics.get("eval/task_score", eval_metrics["eval/episode_return"]) if self.evaluation_active else jnp.asarray(-jnp.inf))
+                    def save_with_check(policy_state, critic_state, discriminator_state, reward_fn_state, disc_buffer, etas_buffer, eval_score, iteration):
+                        self.save_all(lambda file_name=None: self.save(policy_state, critic_state, discriminator_state, reward_fn_state, disc_buffer, etas_buffer, file_name=file_name), eval_score, iteration)
+                    jax.debug.callback(save_with_check, policy_state, critic_state, discriminator_state, reward_fn_state, disc_buffer, etas_buffer, eval_score, multi_learning_iteration_step)
 
                 return (policy_state, critic_state, discriminator_state, reward_fn_state, disc_buffer, etas_buffer, (expert_states, expert_actions, expert_next_states, expert_absorbing), env_state, key), None
 
@@ -703,6 +723,8 @@ class TRIRL_PPO:
     
 
     def log(self, name, value, step):
+        if hidden(name):   # constant / duplicated metrics (trust_region_irl/hidden_metrics.py)
+            return
         if self.track_wandb:
             self.wandb_log_cache[name] = value
         if self.track_tb:
@@ -732,7 +754,26 @@ class TRIRL_PPO:
             rlx_logger.info("└" + "─" * 31 + "┴" + "─" * 16 + "┘")
 
 
-    def save(self, policy_state, critic_state, discriminator_state, reward_fn_state, disc_buffer, etas_buffer):
+    def save_all(self, save_fn, eval_score, iteration):
+        """latest.model at every save, a periodic checkpoint every save_every_env_steps, best.model by the eval score."""
+        save_fn()
+
+        if self.save_every_env_steps > 0:   # periodic checkpoint when this save crosses a multiple of save_every_env_steps
+            steps_per_save = self.nr_updates_per_multi_learning_iteration * self.nr_steps * self.nr_envs
+            step = (int(np.asarray(iteration).reshape(-1)[0]) + 1) * steps_per_save
+            if step // self.save_every_env_steps > (step - steps_per_save) // self.save_every_env_steps:
+                name = f"step_{int(round(step / 1e6)):04d}M.model"
+                save_fn(file_name=name)
+                rlx_logger.info(f"[save-periodic] {name} at {step} env steps")
+        if self.evaluation_active:
+            score = float(np.asarray(eval_score).reshape(-1)[0])
+            if score > self.best_eval_score:   # best.model: the highest eval/task_score (eval/episode_return if the env has no task score)
+                self.best_eval_score = score
+                save_fn(file_name=self.best_model_file_name)
+                rlx_logger.info(f"[save-best] new best eval score={score:.4f} -> {self.best_model_file_name}")
+
+    def save(self, policy_state, critic_state, discriminator_state, reward_fn_state, disc_buffer, etas_buffer, file_name=None):
+        file_name = file_name or self.latest_model_file_name
         checkpoint = {
             "policy": policy_state,
             "critic": critic_state,
@@ -747,12 +788,12 @@ class TRIRL_PPO:
         self.latest_model_checkpointer.save(f"{self.save_path}/tmp", checkpoint, save_args=save_args)
         with open(f"{self.save_path}/tmp/config_algorithm.json", "w") as f:
             json.dump(self.config.algorithm.to_dict(), f)
-        shutil.make_archive(f"{self.save_path}/{self.latest_model_file_name}", "zip", f"{self.save_path}/tmp")
-        os.rename(f"{self.save_path}/{self.latest_model_file_name}.zip", f"{self.save_path}/{self.latest_model_file_name}")
+        shutil.make_archive(f"{self.save_path}/{file_name}", "zip", f"{self.save_path}/tmp")
+        os.rename(f"{self.save_path}/{file_name}.zip", f"{self.save_path}/{file_name}")
         shutil.rmtree(f"{self.save_path}/tmp")
-
-        if self.track_wandb:
-            wandb.save(f"{self.save_path}/{self.latest_model_file_name}", base_path=self.save_path)
+        # latest and best are uploaded to W&B; the periodic step_<M>M checkpoints stay on disk only (they filled the W&B storage)
+        if self.track_wandb and file_name in (self.latest_model_file_name, self.best_model_file_name):
+            wandb.save(f"{self.save_path}/{file_name}", base_path=self.save_path, policy="end")   # uploaded once, at the end of the run (live re-uploads every evaluation)
     
 
     def load(config, train_env, eval_env, run_path, writer, explicitly_set_algorithm_params):
@@ -796,7 +837,90 @@ class TRIRL_PPO:
         return model
 
 
+    def make_reward_function(self):
+        """Frozen corrected reward for retraining, from the checkpoint's discriminator buffer (exact, no fitted approximation).
+
+        Runs TRIRL's own correction (make_chunked_ensemble_rew_correct) over the saved buffer with each discriminator's saved eta:
+        the corrected reward TRIRL's next iteration would compute over this buffer, without adding a new discriminator. With
+        maximum_eta every buffer entry has one eta, so it is broadcast to the retraining batch. Already scaled by entropy_coef, as in
+        training. Signature of ppo_retraining_curriculum: (theta, states, actions, next_states, absorbing, log_probs) with batch shape
+        (nr_steps, nr_envs); theta is unused (TRIRL has none)."""
+        if self.reward_fn_approximator:
+            raise NotImplementedError("Retraining uses the discriminator buffer; train with reward_fn_approximator=False")
+        discriminator = self.discriminator
+        disc_params, level = ParamsBuffer.sample(self.disc_buffer)
+        capacity = int(jax.tree_util.tree_leaves(disc_params)[0].shape[0])
+        etas_saved = jnp.max(self.etas_buffer.etas.reshape(self.etas_buffer.etas.shape[0], -1), axis=1)   # one eta per entry (maximum_eta); capacity - 1 entries
+        # At save time the eta buffer also holds the newest discriminator's eta, so discriminator j pairs with eta j. Full buffer: TRIRL's next
+        # iteration drops the oldest discriminator (its eta is already gone from the eta buffer), so it is rolled to the end and left out
+        # (level capacity - 1). The etas are padded to the buffer length, so no chunk slice runs past the end (JAX would clamp and shift it).
+        if int(level) >= capacity:
+            disc_params = jax.tree_util.tree_map(lambda x: jnp.roll(x, -1, axis=0), disc_params)
+            level = capacity - 1
+        etas_per_entry = jnp.concatenate([etas_saved, jnp.zeros(capacity - etas_saved.shape[0], etas_saved.dtype)])
+        epsilon, beta, entropy_coef, maximum_eta, chunk_size = self.epsilon, self.beta, self.entropy_coef, self.maximum_eta, self.chunk_size
+
+        def log_density_ratio(inputs, disc_state):
+            s, a, sn, ab = inputs
+            params = getattr(disc_state, "params", disc_state)   # the buffer holds TrainStates (as in training: discriminator_state.params)
+            return jax.vmap(lambda s_, a_, sn_, ab_: discriminator.apply(params, s_, a_, sn_, ab_))(s, a, sn, ab)
+
+        def reward_function(theta, states, actions, next_states, absorbing, log_probs=None):
+            T, N = states.shape[:2]
+            correct = make_chunked_ensemble_rew_correct(log_density_ratio, nr_steps=T, nr_envs=N, epsilon=epsilon, beta=beta,
+                                                        entropy_coef=entropy_coef, maximum_eta=maximum_eta)
+            etas = jnp.broadcast_to(etas_per_entry[:, None, None], (etas_per_entry.shape[0], T, N))
+            inputs = (states.reshape((T * N,) + states.shape[2:]), actions.reshape((T * N,) + actions.shape[2:]),
+                      next_states.reshape((T * N,) + next_states.shape[2:]), absorbing.reshape(-1).astype(jnp.float32))
+            return correct(disc_params, inputs, etas, jnp.zeros((T, N)), level, chunk_size=chunk_size).reshape(T, N)
+
+        return reward_function
+
+
     def test(self, episodes):
+        if self.retraining:
+            self.retrain_ppo()
+        else:
+            self.test_irl(episodes)
+
+
+    def retrain_ppo(self):
+        """PPO from scratch on the frozen corrected reward of the loaded checkpoint (runner.mode=test, algorithm.retraining=True)."""
+        self.config.runner.track_tb = True
+        self.config.runner.track_wandb = True
+        self.config.runner.track_console = True
+        self.config.runner.save_model = True   # RL-X test mode forbids saving; the retrained policy is the result, so keep it
+        run_name = f"{self.config.runner.run_name}_ppo_retraining"
+        run_path = os.path.abspath(f"runs/{self.config.runner.project_name}/{self.config.runner.exp_name}/{run_name}")
+        os.makedirs(run_path, exist_ok=True)
+
+        if self.config.runner.track_wandb:
+            wandb.init(entity=self.config.runner.wandb_entity, project=self.config.runner.project_name, group=self.config.runner.exp_name,
+                       name=run_name, notes=self.config.runner.notes, sync_tensorboard=True, config=self.config.to_dict(), monitor_gym=True, save_code=True)
+
+        writer = None
+        if self.config.runner.track_tb:
+            from torch.utils.tensorboard import SummaryWriter
+            writer = SummaryWriter(run_path)
+            all_config_items = self.config.runner.items() + self.config.algorithm.items() + self.config.environment.items()
+            writer.add_text("hyperparameters", "|param|value|\n|-|-|\n%s" % ("\n".join([f"|{key}|{value}|" for key, value in all_config_items])))
+
+        # Retraining is always the KL trust-region PPO with absorbing-state handling (as for SPIRL and AIRL), on the fixed reward
+        from trust_region_irl.algorithms.ppo_retraining_curriculum import PPO_RETRAINING_CURRICULUM
+        model = PPO_RETRAINING_CURRICULUM(self.config, self.train_env, self.eval_env, run_path, writer, self.make_reward_function())
+
+        try:
+            model.train()
+        finally:
+            self.train_env.close()
+            self.eval_env.close()
+            if writer is not None:
+                writer.close()
+            if self.config.runner.track_wandb:
+                wandb.finish()
+
+
+    def test_irl(self, episodes):
         rlx_logger.info("Testing runs infinitely. The episodes parameter is ignored.")
 
         @jax.jit

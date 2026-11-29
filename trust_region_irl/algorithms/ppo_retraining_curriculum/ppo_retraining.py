@@ -13,6 +13,7 @@ from flax.training import orbax_utils
 import orbax.checkpoint
 import optax
 import wandb
+from trust_region_irl.hidden_metrics import hidden
 
 # Same policy and critic as trirl_ppo_spr (the local copies are identical to it)
 from trust_region_irl.algorithms.ppo_retraining_curriculum.general_properties import GeneralProperties
@@ -78,6 +79,7 @@ class PPO_RETRAINING_CURRICULUM:
         self.os_shape = self.train_env.single_observation_space.shape
         self.as_shape = self.train_env.single_action_space.shape
         self.horizon = self.train_env.horizon
+        self.nr_eval_envs = getattr(self.eval_env, "eval_nr_envs", None) or self.nr_envs   # a deterministic eval env (fixed pizza) needs one episode, not nr_envs identical ones
 
         # PPO as in trirl_ppo, without the reward correction: trust-region (KL) loss and absorbing-state handling
         self.init_eta = config.algorithm.init_eta
@@ -106,7 +108,7 @@ class PPO_RETRAINING_CURRICULUM:
         # Fixed reward theta (no theta curriculum): the corrected-reward theta stored in the loaded TRIRL checkpoint,
         # so theta and the encoder of the reward come from the same point of TRIRL training
         if not (hasattr(config.runner, "load_model") and config.runner.load_model):
-            raise ValueError("runner.load_model must point to a TRIRL checkpoint to read the reward theta from")
+            raise ValueError("runner.load_model must point to the IRL checkpoint whose reward is retrained on")
         checkpoint_path = os.path.abspath(config.runner.load_model)
         self.reward_model_path = checkpoint_path  # written next to the saved policy (retraining_info.json)
         unpack_dir = os.path.join(os.path.dirname(checkpoint_path), "tmp_reward_theta")
@@ -121,10 +123,16 @@ class PPO_RETRAINING_CURRICULUM:
             metadata = getattr(metadata, "tree", metadata)
             restore_args = jax.tree_util.tree_map(lambda _: orbax.checkpoint.RestoreArgs(restore_type=np.ndarray), metadata)
             checkpoint = checkpointer.restore(unpack_dir, restore_args=restore_args)
-            self.theta = jnp.array(np.asarray(checkpoint["corrected_reward"]["params"]["params"]["theta"]))
+            if "corrected_reward" in checkpoint:
+                self.theta = jnp.array(np.asarray(checkpoint["corrected_reward"]["params"]["params"]["theta"]))
+            else:   # AIRL / TRIRL checkpoints: the reward function is fully defined by the checkpoint and ignores theta
+                self.theta = jnp.zeros((1,), dtype=jnp.float32)
         finally:
             shutil.rmtree(unpack_dir)
-        rlx_logger.info(f"Loaded the corrected-reward theta (shape {self.theta.shape}) from {checkpoint_path}.")
+        if "corrected_reward" in checkpoint:
+            rlx_logger.info(f"Loaded the corrected-reward theta (shape {self.theta.shape}) from {checkpoint_path}.")
+        else:
+            rlx_logger.info(f"No corrected-reward theta in {checkpoint_path}: using the reward function of the loaded algorithm as is.")
 
         if self.evaluation_and_save_frequency % self.batch_size != 0:
             raise ValueError("Evaluation and save frequency must be a multiple of batch size")
@@ -217,7 +225,7 @@ class PPO_RETRAINING_CURRICULUM:
                         value = self.critic.apply(critic_state.params, observation).squeeze(-1)
                         env_state = self.train_env.step(env_state, processed_action)
                         transition = (observation, env_state.actual_next_observation, action, env_state.reward, value,
-                                      env_state.terminated, log_prob, action_mean, env_state.info)
+                                      env_state.terminated, log_prob, action_mean, action_logstd, env_state.info, env_state.terminated | env_state.truncated)   # the rollout policy (mean and log-std) is the old policy of the update's KL
 
                         if self.render:
                             def render(env_state):
@@ -231,7 +239,7 @@ class PPO_RETRAINING_CURRICULUM:
                     single_rollout_carry, batch = jax.lax.scan(single_rollout, (policy_state, critic_state, env_state, key), None,
                                                                self.nr_steps)
                     policy_state, critic_state, env_state, key = single_rollout_carry
-                    states, next_states, actions, env_rewards, values, terminations, log_probs, old_action_means, infos = batch
+                    states, next_states, actions, env_rewards, values, terminations, log_probs, old_action_means, old_action_logstd, infos, dones = batch
 
                     # Learnt reward (already scaled by entropy_coef in the reward function), no reward correction
                     learnt_rewards = self.reward_function(current_theta, states, actions, next_states, terminations, log_probs)
@@ -248,7 +256,7 @@ class PPO_RETRAINING_CURRICULUM:
                     def calculate_gae_advantages(critic_state, next_states, rewards, values, terminations):
                         def compute_advantages(carry, t):
                             prev_advantage = carry[0]
-                            advantage = delta[t] + self.gamma * self.gae_lambda * (1 - terminations[t]) * prev_advantage
+                            advantage = delta[t] + self.gamma * self.gae_lambda * (1 - dones[t]) * prev_advantage   # stop at every episode end (terminated or truncated): after it the env has reset
                             return (advantage,), advantage
 
                         next_values = self.critic.apply(critic_state.params, next_states).squeeze(-1)
@@ -266,7 +274,7 @@ class PPO_RETRAINING_CURRICULUM:
                         """
                         def compute_advantages(carry, t):
                             prev_advantage = carry[0]
-                            advantage = delta[t] + self.gamma * self.gae_lambda * (1 - terminations[t]) * prev_advantage
+                            advantage = delta[t] + self.gamma * self.gae_lambda * (1 - dones[t]) * prev_advantage   # stop at every episode end (terminated or truncated): after it the env has reset
                             return (advantage,), advantage
 
                         next_values = self.critic.apply(critic_state.params, next_states).squeeze(-1)
@@ -346,10 +354,10 @@ class PPO_RETRAINING_CURRICULUM:
                         return loss, (metrics)
 
                     # Gradients must only flow through the predicted ones.
-                    # The log standard deviation is a state-independent parameter, so the rollout's value is the
-                    # parameter before this update (shape (1, as_shape) -> (as_shape,))
+                    # The old policy is the rollout policy, stored with every transition: its means per state and its log-std
+                    # (a state-independent parameter, so one value per rollout: shape (as_shape,))
                     old_action_means = jax.lax.stop_gradient(old_action_means)
-                    old_action_logstd = jax.lax.stop_gradient(policy_state.params["params"]["policy_logstd"])[0]
+                    old_action_logstd = jax.lax.stop_gradient(old_action_logstd).reshape((-1,) + self.as_shape)[0]
 
                     batch_states = states.reshape((-1,) + self.os_shape)
                     batch_actions = actions.reshape((-1,) + self.as_shape)
@@ -410,6 +418,23 @@ class PPO_RETRAINING_CURRICULUM:
                         jnp.exp(policy_state.params["params"]["policy_logstd"]))
 
                     optimization_metrics["correction/eta"] = eta
+
+                    # Logging only: the KL this update actually made, KL(rollout policy || policy after all epochs), on an evenly spaced
+                    # subset of the rollout's states (no random draw, so training is unchanged). loss/trust_region_loss averages the KL over
+                    # all epochs and minibatches (starting at 0), so it understates the final change the trust region is meant to bound.
+                    kl_states = batch_states[::max(1, batch_states.shape[0] // 32768)]
+                    kl_old_mean = batch_action_means[::max(1, batch_action_means.shape[0] // 32768)]
+                    kl_new_mean, kl_new_logstd = self.policy.apply(policy_state.params, kl_states)
+                    kl_old_std, kl_new_std = jnp.exp(old_action_logstd), jnp.exp(kl_new_logstd)
+                    kl_mean_part = 0.5 * jnp.sum(((kl_old_mean - kl_new_mean) / kl_old_std) ** 2, axis=-1)
+                    kl_cov_part = 0.5 * jnp.sum(2.0 * (old_action_logstd - kl_new_logstd) + (kl_new_std / kl_old_std) ** 2 - 1.0, axis=-1)
+                    update_kl = kl_mean_part + kl_cov_part
+                    optimization_metrics["policy_kl/update_kl"] = jnp.mean(update_kl)
+                    optimization_metrics["policy_kl/update_kl_max"] = jnp.max(update_kl)
+                    optimization_metrics["policy_kl/update_kl_mean_part"] = jnp.mean(kl_mean_part)
+                    optimization_metrics["policy_kl/update_kl_std_part"] = jnp.mean(kl_cov_part)
+                    optimization_metrics["policy_kl/eta_times_update_kl"] = eta * jnp.mean(update_kl)
+                    optimization_metrics["loss/trust_region_penalty"] = eta * jnp.mean(optimization_metrics["loss/trust_region_loss"])   # the penalty term added to the loss (epoch / minibatch mean)
                     optimization_metrics["reward/learnt_mean"] = jnp.mean(learnt_rewards)
                     optimization_metrics["reward/learnt_std"] = jnp.std(learnt_rewards)
 
@@ -463,7 +488,7 @@ class PPO_RETRAINING_CURRICULUM:
                         return (policy_state, eval_env_state), None
 
                     key, reset_key = jax.random.split(key)
-                    reset_keys = jax.random.split(reset_key, self.nr_envs)
+                    reset_keys = jax.random.split(reset_key, self.nr_eval_envs)
                     eval_env_state = self.eval_env.reset(reset_keys, True)
                     if self.curriculum_success:
                         # Fixed final threshold, so eval/episode_return and the best-model choice are comparable over training
@@ -479,6 +504,11 @@ class PPO_RETRAINING_CURRICULUM:
 
                     if "rollout/is_success" in eval_env_state.info:
                         eval_metrics["eval/is_success"] = jnp.mean(eval_env_state.info["rollout/is_success"])
+                    if "rollout/task_score" in eval_env_state.info:   # the env's task score (higher is better); best.model is chosen by it
+                        eval_metrics["eval/task_score"] = jnp.mean(eval_env_state.info["rollout/task_score"])
+                    for name in ("coverage", "off_pizza_frac", "wandered_off"):   # pizza: spreading details of the eval episode
+                        if f"rollout/{name}" in eval_env_state.info:
+                            eval_metrics[f"eval/{name}"] = jnp.mean(eval_env_state.info[f"rollout/{name}"])
 
                     if "rollout/task_err" in eval_env_state.info:
                         eval_metrics["eval/task_err"] = jnp.mean(eval_env_state.info["rollout/task_err"])
@@ -497,7 +527,7 @@ class PPO_RETRAINING_CURRICULUM:
                     # Saving
                     if self.save_model:
                         # Fetch episode_return from eval_metrics, fallback to -inf if not evaluating
-                        eval_return_for_save = (eval_metrics["eval/episode_return"]
+                        eval_return_for_save = (eval_metrics.get("eval/task_score", eval_metrics["eval/episode_return"])
                                                 if self.evaluation_active else jnp.asarray(-jnp.inf))
 
                         def save_with_check(policy_state, critic_state, eval_return):
@@ -511,7 +541,7 @@ class PPO_RETRAINING_CURRICULUM:
                                     self.best_eval_return = current_return
                                     self.save(policy_state, critic_state, file_name=self.best_model_file_name)
                                     rlx_logger.info(
-                                        f"[save-best] new best eval/episode_return={current_return:.4f} -> {self.best_model_file_name}")
+                                        f"[save-best] new best eval score (eval/task_score, else eval/episode_return)={current_return:.4f} -> {self.best_model_file_name}")
 
                         jax.debug.callback(save_with_check, policy_state, critic_state, eval_return_for_save)
 
@@ -529,6 +559,8 @@ class PPO_RETRAINING_CURRICULUM:
         rlx_logger.info(f"Average time: {max([time.time() - t for t in self.start_time]):.2f} s")
 
     def log(self, name, value, step):
+        if hidden(name):   # constant / duplicated metrics (trust_region_irl/hidden_metrics.py)
+            return
         if self.track_tb:
             self.writer.add_scalar(name, value, step)
         if self.track_wandb:
@@ -585,7 +617,9 @@ class PPO_RETRAINING_CURRICULUM:
         # We REMOVED the os.rename line that was deleting the .zip extension
         shutil.rmtree(f"{self.save_path}/tmp")
 
-        # Model files are not uploaded to W&B (periodic checkpoints filled the W&B storage); they stay in save_path
+        # latest and best are uploaded to W&B; the periodic step_<M>M checkpoints stay on disk only (they filled the W&B storage)
+        if self.track_wandb and file_name in (self.latest_model_file_name, self.best_model_file_name):
+            wandb.save(f"{self.save_path}/{file_name}.zip", base_path=self.save_path, policy="end")   # uploaded once, at the end of the run (live re-uploads every evaluation)
 
     def load(config, train_env, eval_env, run_path, writer, explicitly_set_algorithm_params):
         splitted_path = config.runner.load_model.split("/")
