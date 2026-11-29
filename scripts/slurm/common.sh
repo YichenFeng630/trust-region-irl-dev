@@ -23,3 +23,23 @@ watch_overflow() {   # watch_overflow PID LOG
         fi; sleep 30
     done
 }
+# GPU metrics from nvidia-smi, sampled every GPU_SAMPLE_S (default 5) s for the whole job (training + final evaluation); at the end
+# experiments/evaluation/log_gpu.py adds them to the run's W&B entry (summary gpu/*, a memory-over-time plot, the CSV). The job
+# only sees its own GPU (Slurm), which log_gpu.py checks (gpu/count) and records (gpu/name, gpu/uuid).
+gpu_monitor_start() {   # gpu_monitor_start CSV  (sets GPU_MON_PID)
+    echo "timestamp,index,uuid,name,memory_used_MiB,memory_total_MiB,utilization_pct,power_W,temperature_C" > "$1"
+    ( while true; do
+        nvidia-smi --query-gpu=timestamp,index,uuid,name,memory.used,memory.total,utilization.gpu,power.draw,temperature.gpu \
+            --format=csv,noheader,nounits >> "$1" 2>/dev/null
+        sleep "${GPU_SAMPLE_S:-5}"
+    done ) &
+    GPU_MON_PID=$!
+}
+gpu_monitor_stop() { [[ -n $GPU_MON_PID ]] && { kill "$GPU_MON_PID" 2>/dev/null; wait "$GPU_MON_PID" 2>/dev/null; }; return 0; }
+gpu_log_wandb() {   # gpu_log_wandb CSV WANDB_RUN_ID PROJECT ENTITY  (never fails the job)
+    gpu_monitor_stop
+    [[ -n $2 ]] || { echo "GPU metrics: no W&B run, kept in $1"; return 0; }
+    python -u "$REPO/experiments/evaluation/log_gpu.py" --csv "$1" --wandb-run-id "$2" --wandb-project "$3" --wandb-entity "$4" \
+        || echo "WARNING GPU metrics not logged to W&B (job result unaffected; CSV in $1)"
+    return 0
+}

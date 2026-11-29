@@ -9,11 +9,12 @@ def get_config(environment_name):
     config.render = False
     config.device = "gpu"
     config.copy_train_env_for_eval = True
-    config.horizon = 200               # steps at 20 Hz (10 s), as the BaMPC demos; fixed, no early termination
-    config.impl = "jax"                # MJX backend: jax | warp (MuJoCo 3.6, see requirements.txt)
+    config.horizon = 600               # steps at 20 Hz (30 s, as the 30 s BaMPC demos balance_fr3_varied30s_300_hist.npz); fixed, no early termination
+    config.impl = "warp"               # MJX backend: warp (paper: all runs) | jax (MuJoCo 3.6, see requirements.txt)
     config.contacts_per_env = 64       # warp only: contact slots per env in the shared contact pools
-    config.obs_mode = "full"           # full (39, with ball and plate velocities) | positions_history (43, positions now and one step back)
-    config.lost_terminates = False     # True: losing the ball ends the episode as a failure (terminated)
+    config.obs_mode = "positions_history"   # paper: no ball or plate velocities (43: positions now and one step back, as on the real robot) | full (39, with ball and plate velocities)
+    config.reward_style = "bampc_cost"  # env reward (training/eval return; IRL does not train on it): bampc_cost = -(BaMPC cost) | neg_dist = -(xy ball-goal distance)
+    config.lost_terminates = True      # paper: losing the ball ends the episode as a failure (terminated); False: the ball loss is only a metric
     # dynamics variants for reward-transfer tests (1.0 = nominal BaMPC task)
     config.ball_mass_scale = 1.0       # ball mass and inertia
     config.tilt_gain_scale = 1.0       # IK: commanded plate tilt rate per unit action
