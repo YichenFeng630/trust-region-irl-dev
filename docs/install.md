@@ -36,14 +36,8 @@ python -c "import mujoco, jax, warp; print(mujoco.__version__, jax.devices(), wa
 The paper's original environment (MuJoCo 3.2 with LocoMujoco for the G1 and Go2 tasks) is described in this file at
 the `icml26` tag.
 
-#### Dataset
+#### Demonstrations
 
-We host the dataset on **HuggingFace [https://huggingface.co/datasets/anishdiwan/trirl_dataset](https://huggingface.co/datasets/anishdiwan/trirl_dataset)**.
-```bash
-# Make sure git-xet is installed (https://hf.co/docs/hub/git-xet)
-curl -sSfL https://hf.co/git-xet/install.sh | sh
-git clone https://huggingface.co/datasets/anishdiwan/trirl_dataset
-```
-
-The demonstrations for the pizza and ball-balancing tasks are generated with the scripts in `scripts/pizza` and
-`scripts/balance` and saved into `trirl_dataset/rl_expert`; see [usage.md](usage.md).
+The expert demonstration files are in `trirl_dataset/rl_expert/`; the paper's three files are part of the repository
+([team_launch.md](team_launch.md), step 1.3). The pizza and ball-balancing
+demonstrations can also be generated with the scripts in `scripts/pizza` and `scripts/balance`; see [usage.md](usage.md).

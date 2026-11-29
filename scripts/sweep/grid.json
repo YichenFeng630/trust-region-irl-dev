@@ -1,0 +1,5 @@
+{"_comment": "Discriminator sweep grid (single source for disc_sweep.sh, assign_sweep.py, score_sweep.py). Equal budget: 4 step counts x 3 learning rates = 12 settings per method and task, each 100M steps; then the top 2 per method and task get seeds 1 and 2 (confirmation), winner = best mean over seeds 0-2. Steps: discriminator gradient steps per iteration (524,288 env steps), from each method's sensible low end, ~log-spaced, up to the shared default 10,240.",
+ "nr_disc_steps": {"airl": [38, 128, 1024, 10240], "trirl": [128, 512, 2048, 10240], "spirl": [256, 1024, 4096, 10240]},
+ "learning_rate_disc": ["3e-5", "1e-4", "3e-4"],
+ "confirm_top": 2,
+ "confirm_seeds": [1, 2]}

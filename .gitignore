@@ -5,7 +5,13 @@ dist/
 .DS_Store
 runs/
 wandb/
-trirl_dataset
+trirl_dataset/*
+!trirl_dataset/rl_expert/
+trirl_dataset/rl_expert/*
+# the paper's three demo files are part of the repository
+!trirl_dataset/rl_expert/pusht_mtp_random_200_episodes.npz
+!trirl_dataset/rl_expert/pizza_dr_demos_100_fixed_centre.npz
+!trirl_dataset/rl_expert/balance_fr3_varied30s_300_hist.npz
 logs/
 results/
 trust_region_irl/algorithms/trirl_discrete/outputs/
@@ -25,3 +31,7 @@ experiments/evaluate_models_byol_s.sh
 experiments/run_exp_byol.bash
 
 BYOL_CHANGES.md
+
+# local run outputs of the sweep / paper launchers
+sweeps/
+scripts/paper/jobs_*.tsv
