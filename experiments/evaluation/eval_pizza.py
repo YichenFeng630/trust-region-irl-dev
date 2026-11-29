@@ -13,7 +13,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-from eval_common import build_env, load_checkpoint, make_policy_step
+from eval_common import build_env, load_checkpoint, make_checkpoint_step
 
 
 
@@ -25,7 +25,7 @@ def evaluate(checkpoint, env_args, out_dir, **_):
     cx, cy, R = env.fixed_pizza
     state = env.reset(jax.random.split(jax.random.PRNGKey(0), 1), True)   # eval mode: no wander cut
     state = jax.tree_util.tree_map(lambda x: jnp.asarray(x, dtype=x.dtype), state)
-    step = make_policy_step(env, config, ckpt["policy"]["params"])
+    step = make_checkpoint_step(env, config, ckpt)
 
     qpos, xy, cov, landed, off = [np.asarray(state.data.qpos)[0]], [], [], [], []
     end = None

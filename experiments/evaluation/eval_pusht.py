@@ -9,7 +9,7 @@ import jax
 import jax.numpy as jnp
 import mujoco
 
-from eval_common import build_env, load_checkpoint, make_policy_step
+from eval_common import build_env, load_checkpoint, make_checkpoint_step
 from env_policy import caption, load_font, CAMERA, FPS
 from render_style import paper_model, VIDEO_W, VIDEO_H
 from success import iou
@@ -26,7 +26,7 @@ def evaluate(checkpoint, env_args, out_dir, n_episodes=N_EPISODES, seed_start=0,
     state = jax.tree_util.tree_map(lambda x: jnp.asarray(x, dtype=x.dtype), state)   # reset leaves weak types; avoid a second compile of step
     q0 = np.asarray(state.data.qpos)
     start_poses = np.stack([q0[:, 0], q0[:, 1], np.mod(2.0 * np.arctan2(q0[:, 6], q0[:, 3]), 2.0 * np.pi)], axis=1)
-    step = make_policy_step(env, config, ckpt["policy"]["params"])
+    step = make_checkpoint_step(env, config, ckpt)
 
     k = min(n_videos, n_episodes)
     qpos_trace = [q0[:k]]
