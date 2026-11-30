@@ -17,6 +17,7 @@ experiments/plot_reward.py
 experiments/view_model.sh
 experiments/evaluate_model.py
 experiments/evaluations/
+experiments/mtp_transfer_results/
 experiments/evaluation_scripts
 experiments/pusht_franka_eval_mtp
 experiments/evaluate_models.sh
