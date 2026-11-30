@@ -38,6 +38,6 @@ the `icml26` tag.
 
 #### Demonstrations
 
-The expert demonstration files go into `trirl_dataset/rl_expert/` (created by `install.sh`). For the paper runs they are
-shared through the team's Google Drive folder ([team_launch.md](team_launch.md), step 1.3). The pizza and ball-balancing
+The expert demonstration files are in `trirl_dataset/rl_expert/`; the paper's three files are part of the repository
+([team_launch.md](team_launch.md), step 1.3). The pizza and ball-balancing
 demonstrations can also be generated with the scripts in `scripts/pizza` and `scripts/balance`; see [usage.md](usage.md).

@@ -31,8 +31,7 @@ pip install -e . --no-deps --config-settings editable_mode=compat
 cd "$THIS_REPO"
 pip install -e . --no-deps
 
-# Demo folder: the expert demonstration files are copied into it (docs/install.md, "Demonstrations"; for the paper runs
-# from the team's Google Drive folder, docs/team_launch.md).
+# Demo folder (the paper's three demonstration files are already in it: part of the repository; docs/install.md, "Demonstrations").
 cd "$THIS_REPO"
 mkdir -p trirl_dataset/rl_expert
 

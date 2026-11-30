@@ -5,7 +5,13 @@ dist/
 .DS_Store
 runs/
 wandb/
-trirl_dataset
+trirl_dataset/*
+!trirl_dataset/rl_expert/
+trirl_dataset/rl_expert/*
+# the paper's three demo files are part of the repository
+!trirl_dataset/rl_expert/pusht_mtp_random_200_episodes.npz
+!trirl_dataset/rl_expert/pizza_dr_demos_100_fixed_centre.npz
+!trirl_dataset/rl_expert/balance_fr3_varied30s_300_hist.npz
 logs/
 results/
 trust_region_irl/algorithms/trirl_discrete/outputs/

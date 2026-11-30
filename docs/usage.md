@@ -276,8 +276,7 @@ The `#SBATCH` lines (partition `main`, excluded node) are for the IAS cluster; c
 
 Expert datasets are `.npz` files with `states`, `actions`, `next_states`, `rewards` and `absorbing` (1 on the last step of
 each demo), stored demo after demo, plus `episode_lengths` and `demo_meta`, in `trirl_dataset/rl_expert/`. The paper's
-demonstration files are shared through the team's Google Drive folder (docs/team_launch.md); the pizza and ball-balancing
-ones are generated:
+three demonstration files are part of the repository (docs/team_launch.md); the pizza and ball-balancing ones are generated:
 
 **Pizza** (synthetic spirals, played through the environment itself):
 ```bash
