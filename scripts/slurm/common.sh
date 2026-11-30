@@ -12,6 +12,19 @@ source "$CONDA_BASE/etc/profile.d/conda.sh"
 conda activate "$CONDA_ENV"
 export PYTHONPATH="$REPO:$RLX${PYTHONPATH:+:$PYTHONPATH}"
 export XLA_PYTHON_CLIENT_PREALLOCATE=false   # several jobs may share a GPU's memory with other processes
+# Warp kernel cache: a private, node-local copy per job, started from the shared cache (~/.cache/warp/<version>), which jobs then
+# only read. Jobs compiling the same new kernels into the one shared cache at once (the home folder, shared by all nodes) collided:
+# "CUDA kernel build failed with error code 6" (2026-11-30, the first pusht_viperx jobs). Kernels a job compiles stay in its copy,
+# which is removed when the job ends. WARP_SHARED_CACHE=1 keeps the shared cache (e.g. to fill it once after a scene or Warp change).
+if [[ ${WARP_SHARED_CACHE:-0} != 1 ]]; then
+    _warp_version=$(python -c "import warp.config as c; print(c.version)" 2>/dev/null)
+    export WARP_CACHE_PATH=${TMPDIR:-/tmp}/warp_cache_${USER}_${SLURM_JOB_ID:-$$}
+    mkdir -p "$WARP_CACHE_PATH"
+    if [[ -n $_warp_version && -d $HOME/.cache/warp/$_warp_version ]]; then
+        cp -r "$HOME/.cache/warp/$_warp_version/." "$WARP_CACHE_PATH/" 2>/dev/null || true
+    fi
+    trap 'rm -rf "$WARP_CACHE_PATH"' EXIT
+fi
 # Warp prints a line per compiled kernel module; hide those (and headless-display warnings) from the job output
 quiet() { grep -v --line-buffered "^Warp \|^   \|Module \|Kernel cache\|GLFW\|DISPLAY\|abstract_arrays\|return np.asarray"; }
 describe() { echo "$(git -C "$REPO" log --oneline -1) | branch $(git -C "$REPO" branch --show-current) | env $CONDA_ENV | mujoco $(python -c 'import mujoco; print(mujoco.__version__)') | gpu $(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null)"; }
