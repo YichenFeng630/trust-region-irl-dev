@@ -14,13 +14,21 @@
 #
 # Variables: SRC_CKPT (required), ALGO (spirl.flax_full_jit | airl_ppo.flax_full_jit: the algorithm that produced SRC_CKPT), ENV_NAME (balance_fr3_mjx), IMPL (warp), SEED (0), NR_ENVS (4096), STEPS (400e6: paper protocol), RUN_NAME,
 # PROJECT (reward_transfer), ETA (5: starting weight of the KL trust-region penalty in retraining, decaying linearly to 0; SPIRL training starts at 30), ALGO_ARGS,
-# ENV_ARGS, WANDB_ENTITY (trirl). The run is saved as <RUN_NAME>_ppo_retraining.
+# ENV_ARGS, WANDB_ENTITY (trirl), SRC_FETCH ("<algo> <seed>", e.g. "spirl 1": if SRC_CKPT is missing, download that PushT training run's
+# latest checkpoint from W&B WANDB_ENTITY/SRC_PROJECT (default RSS_abstract_experiment) into experiments/runs/SRC_PROJECT/pusht_<algo>/
+# <algo>_pusht_s<seed>/models/, for accounts that cannot read the training account's files). The run is saved as <RUN_NAME>_ppo_retraining.
 source "${REPO:-${SLURM_SUBMIT_DIR:-$PWD}}/scripts/slurm/common.sh"   # REPO (exported) lets jobs be submitted from anywhere
 : "${SRC_CKPT:?set SRC_CKPT to an IRL model archive}"
 ENV_NAME=${ENV_NAME:-balance_fr3_mjx}; IMPL=${IMPL:-warp}; SEED=${SEED:-0}; NR_ENVS=${NR_ENVS:-4096}; STEPS=${STEPS:-400e6}; ETA=${ETA:-5}; ALGO=${ALGO:-spirl.flax_full_jit}; EXP_NAME=${EXP_NAME:-ppo_retrain}   # EXP_NAME: the W&B group and run folder
 RETRAIN_PPO_ARGS="--algorithm.learning_rate=4e-4 --algorithm.anneal_learning_rate=True --algorithm.nr_steps=128 --algorithm.nr_epochs=10 --algorithm.minibatch_size=512 --algorithm.gamma=0.99 --algorithm.gae_lambda=0.95 --algorithm.clip_range=0.2 --algorithm.entropy_coef=0.001 --algorithm.critic_coef=1.0 --algorithm.max_grad_norm=5.0 --algorithm.std_dev=0.4 --algorithm.env_reward_frac=0.0 --algorithm.handle_absorbing_states=True --algorithm.const_eta=False --algorithm.evaluation_and_save_frequency=5242880"
 RUN_NAME=${RUN_NAME:-ppo_on_reward_s${SEED}}; PROJECT=${PROJECT:-reward_transfer}; WANDB_ENTITY=${WANDB_ENTITY:-trirl}
 LOG=$LOG_DIR/${RUN_NAME}_${SLURM_JOB_ID}.console
+# SRC_FETCH: download the checkpoint from W&B if it is not on disk (experiments/mtp_transfer/fetch_checkpoints.py; only when missing)
+if [[ -n $SRC_FETCH && ! -f "$REPO/$SRC_CKPT" && ! -f "$SRC_CKPT" ]]; then
+  read -r F_ALGO F_SEED <<< "$SRC_FETCH"; SRC_PROJECT=${SRC_PROJECT:-RSS_abstract_experiment}
+  python -u -c "import sys; sys.path.insert(0, '$REPO/experiments/mtp_transfer'); from fetch_checkpoints import fetch_checkpoints; fetch_checkpoints('$REPO/experiments/runs/$SRC_PROJECT', '$F_ALGO', ['$F_SEED'], 'latest', '$WANDB_ENTITY', '$SRC_PROJECT')" \
+    || { echo "could not download the checkpoint of ${F_ALGO}_pusht_s${F_SEED} from W&B $WANDB_ENTITY/$SRC_PROJECT"; exit 6; }
+fi
 # loading unpacks the archive next to itself, so work on a private copy (parallel jobs on one checkpoint would collide)
 # SRC_CKPT: a SPIRL / retraining *.model.zip or an AIRL / TRIRL *.model (both zip archives), relative to the repo or absolute
 SRC=$([[ -f "$REPO/$SRC_CKPT" ]] && echo "$REPO/$SRC_CKPT" || echo "$SRC_CKPT")
@@ -41,7 +49,7 @@ grep -q "overflow - please increase" "$LOG" && { gpu_log_wandb "$GPU_CSV" "$WID"
 grep -q "Uncaught exception" "$LOG" && { gpu_log_wandb "$GPU_CSV" "$WID" "$PROJECT" "$WANDB_ENTITY"; echo "run failed (RL-X test mode logs exceptions instead of raising):"; grep -A20 "Uncaught exception" "$LOG" | tail -20; exit 4; }
 EVAL_RUN_DIR=$REPO/experiments/runs/$PROJECT/$EXP_NAME/${RUN_NAME}_ppo_retraining
 # Final evaluation in the same job, on best and latest (experiments/evaluation/final_eval.py: the run's env, Warp), added to this run's W&B entry
-if [[ "$ENV_NAME" =~ ^(pusht_mjx|pizza_dr_mjx|balance_fr3_mjx)$ && $RC -eq 0 ]]; then
+if [[ "$ENV_NAME" =~ ^(pusht_mjx|pizza_dr_mjx|balance_fr3_mjx|pusht_viperx)$ && $RC -eq 0 ]]; then
   python -u "$REPO/experiments/evaluation/final_eval.py" --run-dir "$EVAL_RUN_DIR" --env-name "$ENV_NAME" --env-args="$ENV_ARGS" --checkpoints best,latest \
     --wandb-run-id "$WID" --wandb-project "$PROJECT" --wandb-entity "$WANDB_ENTITY" > "${LOG%.console}.final_eval" 2>&1; ERC=$?
   grep "\[final_eval\]" "${LOG%.console}.final_eval"; [ $ERC -ne 0 ] && { gpu_log_wandb "$GPU_CSV" "$WID" "$PROJECT" "$WANDB_ENTITY"; echo "final evaluation failed:"; tail -15 "${LOG%.console}.final_eval"; exit 5; }

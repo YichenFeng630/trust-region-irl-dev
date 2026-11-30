@@ -809,11 +809,14 @@ class TRIRL_PPO:
                 config.algorithm[key] = value
         model = TRIRL_PPO(config, train_env, eval_env, run_path, writer)
 
-        target = {
-            "policy": model.policy_state,
-            "critic": model.critic_state,
-            "discriminator": model.discriminator_state,
-        }
+        # Retraining (PPO from scratch on the frozen reward) needs only the reward: restore just the parts it is built from, so
+        # the reward also loads into an env whose observation size differs from the training env's (e.g. pusht_viperx, 20-D,
+        # from a pusht_mjx checkpoint, 24-D: the policy and critic would not fit there). The reward reads only the env's
+        # encoder_input_indices (embodiment-free), so its networks fit both.
+        reward_only = bool(config.algorithm.retraining)
+        target = {"discriminator": model.discriminator_state}
+        if not reward_only:
+            target = {"policy": model.policy_state, "critic": model.critic_state, **target}
         if model.reward_fn_approximator:
             target["reward_fn"] = model.reward_fn_state
         else:
@@ -821,10 +824,11 @@ class TRIRL_PPO:
             target["etas_buffer"] = model.etas_buffer
         restore_args = orbax_utils.restore_args_from_target(target)
         checkpointer = orbax.checkpoint.PyTreeCheckpointer()
-        checkpoint = checkpointer.restore(checkpoint_dir, item=target, restore_args=restore_args)
+        checkpoint = checkpointer.restore(checkpoint_dir, item=target, restore_args=restore_args, partial_restore=reward_only)
 
-        model.policy_state = checkpoint["policy"]
-        model.critic_state = checkpoint["critic"]
+        if not reward_only:
+            model.policy_state = checkpoint["policy"]
+            model.critic_state = checkpoint["critic"]
         model.discriminator_state = checkpoint["discriminator"]
         if model.reward_fn_approximator:
             model.reward_fn_state = checkpoint["reward_fn"]
