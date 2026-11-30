@@ -25,6 +25,7 @@ import flax.linen as nn
 from flax.linen.initializers import constant, orthogonal
 from hydrax.files import get_root_path
 from hydrax.task_base import Task
+from hydrax.ik import differential_IK
 from hydrax.utils.utils import (
     euler_to_quaternion,
     mat2quat,
@@ -59,6 +60,14 @@ MAX_SPEED = 0.35   # PushT.MAX_SPEED: the PushT action is the planar ee velocity
 
 class PushTFranka(Task):
     """Push a T-shaped block to a desired pose."""
+
+    # mtp_transfer: the robot-specific parts are hooks (free_scene_path, ARM_JOINT_NAMES, initial_arm_qpos,
+    # make_differential_ik_mapper, execution_ik), so PushTViperX (pusht_viperx_eval.py) can replace the FR3; FR3 behaviour unchanged
+    ARM_JOINT_NAMES = ("fr3_joint1", "fr3_joint2", "fr3_joint3", "fr3_joint4", "fr3_joint5", "fr3_joint6", "fr3_joint7")
+    RENDER_TASK = "pusht"   # experiments/evaluation/render_style.py style of the videos
+
+    def free_scene_path(self):
+        return (get_root_path() / "models" / "fr3_pushT_vel" / "scene_mjx_free.xml").as_posix()
 
     def __init__(
         self,
@@ -116,14 +125,7 @@ class PushTFranka(Task):
                     ).as_posix()
                 )
             elif block_type == "free":
-                mj_model = mujoco.MjModel.from_xml_path(
-                    (
-                        get_root_path()
-                        / "models"
-                        / "fr3_pushT_vel"
-                        / "scene_mjx_free.xml"
-                    ).as_posix()
-                )
+                mj_model = mujoco.MjModel.from_xml_path(self.free_scene_path())
             elif block_type == "3dof":
                 mj_model = mujoco.MjModel.from_xml_path(
                     (
@@ -213,15 +215,7 @@ class PushTFranka(Task):
         ]
 
         # Get actuator joint indices
-        self.actuator_joint_names = [
-            "fr3_joint1",
-            "fr3_joint2",
-            "fr3_joint3",
-            "fr3_joint4",
-            "fr3_joint5",
-            "fr3_joint6",
-            "fr3_joint7",
-        ]
+        self.actuator_joint_names = list(self.ARM_JOINT_NAMES)
         self.actuator_joint_ids = [
             mj_model.joint(name).id for name in self.actuator_joint_names
         ]
@@ -269,6 +263,22 @@ class PushTFranka(Task):
                 [quat[3], quat[0], quat[1], quat[2]]
             )  # w, x, y, z
 
+        q = self.initial_arm_qpos(mj_data)
+        mj_data.qpos[self.actuator_joint_idxs] = q  # Set the robot's joint positions
+
+        # Initial control signal
+        if self.actuation_type == "position":
+            mj_data.ctrl[:] = q
+        elif self.actuation_type == "velocity":
+            mj_data.ctrl[:] = np.zeros_like(q)
+        else:
+            raise ValueError("actuation_type must be 'position' or 'velocity'")
+
+        return mj_model, mj_data
+
+    def initial_arm_qpos(self, mj_data):
+        """Arm joints that put the end effector at goal_pos_ee with goal_quat_ee (damped least-squares IK; mj_data holds the
+        block pose already)."""
         # # Initial guess
         q = np.array(
             [0.0, -np.pi / 4, 0.0, -9 * np.pi / 10, 0.0, 3 * np.pi / 4, np.pi / 4]
@@ -337,17 +347,11 @@ class PushTFranka(Task):
         else:
             print(f"IK did not converge. {err}, {np.linalg.norm(err)}")
 
-        mj_data.qpos[self.actuator_joint_idxs] = q  # Set the robot's joint positions
+        return q
 
-        # Initial control signal
-        if self.actuation_type == "position":
-            mj_data.ctrl[:] = q
-        elif self.actuation_type == "velocity":
-            mj_data.ctrl[:] = np.zeros_like(q)
-        else:
-            raise ValueError("actuation_type must be 'position' or 'velocity'")
-
-        return mj_model, mj_data
+    def execution_ik(self, model, data, u):
+        """Joint velocities that move the end effector with the planar velocity u (m/s) in the executed simulation."""
+        return differential_IK(model=model, data=data, world_site_vel_desired=u)
 
     def get_mocap_T_bids(self):
         return self.mocap_T_bids

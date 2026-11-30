@@ -36,6 +36,9 @@ from mujoco import mjx
 from hydrax.algs import MTP
 from hydrax.ik import differential_IK, gravity_comp_torque
 from hydrax.tasks.pusht_franka_eval import PushTFranka
+from hydrax.tasks.pusht_viperx_eval import PushTViperX
+
+ROBOTS = {"fr3": PushTFranka, "viperx": PushTViperX}   # viperx: the pusht_viperx scene and controller
 
 from rewards import load_reward
 from success import describe, iou, is_success
@@ -59,8 +62,8 @@ EE_GOAL_POS = [0.45, 0.1, 0.035]  # end-effector start position, = PushT.GOAL_PO
 MTP_BATCH_SIZE = 10  # poses per batched planner call with parallel=True (lower it if the GPU runs out of memory)
 
 
-def build_task(learned_reward):
-    return PushTFranka(
+def build_task(learned_reward, robot="fr3"):
+    return ROBOTS[robot](
         ik_type="pinv",
         planning_horizon=PLANNING_HORIZON,
         sim_steps_per_control_step=SIM_STEPS_PER_CONTROL_STEP,
@@ -155,7 +158,7 @@ def roll_out_pose(task, ctrl, jit_optimize, pose, seed, success_threshold, succe
         for i in range(sim_steps_per_replan):
             u = ctrl.get_action(policy_params, i * mj_model.opt.timestep)
             if ctrl.control_mapper is not None and task.actuation_type == "velocity":
-                u = differential_IK(model=mj_model, data=mj_data, world_site_vel_desired=u)
+                u = task.execution_ik(mj_model, mj_data, u)
             if ctrl.gravity_compensator:
                 tau_g = gravity_comp_torque(mj_model, mj_data)
                 mj_data.qfrc_applied[:] = 0.0
@@ -231,7 +234,7 @@ def roll_out_poses_parallel(task, ctrl, batch_optimize, batch_get_action, poses,
                 mj_data = mj_datas[i]
                 u = actions[i]
                 if ctrl.control_mapper is not None and task.actuation_type == "velocity":
-                    u = differential_IK(model=mj_model, data=mj_data, world_site_vel_desired=u)
+                    u = task.execution_ik(mj_model, mj_data, u)
                 if ctrl.gravity_compensator:
                     tau_g = gravity_comp_torque(mj_model, mj_data)
                     mj_data.qfrc_applied[:] = 0.0
@@ -265,7 +268,7 @@ def roll_out_poses_parallel(task, ctrl, batch_optimize, batch_get_action, poses,
 
 
 def run_mtp(t_pos, checkpoint_path, seeds, success_threshold, output_dir, algorithm=None, pose_indices=None,
-            parallel=False, batch_size=MTP_BATCH_SIZE, success_mode="AND", videos=False, video_title=""):
+            parallel=False, batch_size=MTP_BATCH_SIZE, success_mode="AND", videos=False, video_title="", robot="fr3"):
     """Roll out MTP with the checkpoint's reward as cost from poses of t_pos ((nr, 3) [x, y, angle], world frame).
 
     checkpoint_path: an AIRL / TRIRL / SPIRL checkpoint (latest.model, best.model or *.model.zip); algorithm, if given,
@@ -275,6 +278,7 @@ def run_mtp(t_pos, checkpoint_path, seeds, success_threshold, output_dir, algori
     parallel: roll the poses out together, batch_size poses per batched planner call (lower it if the GPU runs out
               of memory); False rolls them out one after the other.
     success_mode / success_threshold: see success.py (AND or SUM).
+    robot: fr3 (PushT) | viperx (pusht_viperx: the ViperX 300s scene and controller).
     videos: also write output_dir/videos/pose_<k>.mp4 (k = 1-based row of t_pos), rendered after the rollout in the
               paper style of the final evaluation (video.py); video_title is kept for callers, the caption is the pose result.
     t_pos=None loads output_dir/t_config.npy. Returns one result dict per pose (with "video": its path, if any).
@@ -292,7 +296,7 @@ def run_mtp(t_pos, checkpoint_path, seeds, success_threshold, output_dir, algori
     pose_indices = [int(i) for i in pose_indices]
 
     # checkpoint_path None: the baseline, MTP's own hand-designed cost (30 |pos err| + 3 |orient err| + 0.005 ee-T distance)
-    task = build_task(load_reward(checkpoint_path, algorithm) if checkpoint_path is not None else None)
+    task = build_task(load_reward(checkpoint_path, algorithm) if checkpoint_path is not None else None, robot)
     ctrl = build_controller(task, seeds[0])  # the random key lives in the params (init_params(seed) per pose)
 
     # Videos: the joint states are recorded during the rollout and rendered after it (paper style, as the final evaluation)
@@ -300,7 +304,7 @@ def run_mtp(t_pos, checkpoint_path, seeds, success_threshold, output_dir, algori
     renderer = None
     if videos:
         video_dir.mkdir(parents=True, exist_ok=True)
-        renderer = PaperVideos(video_fps(task.mj_model), mocap_pos=task.mj_model.body_pos[task.goal_bid],
+        renderer = PaperVideos(video_fps(task.mj_model), render_task=task.RENDER_TASK, mocap_pos=task.mj_model.body_pos[task.goal_bid],
                                mocap_quat=task.mj_model.body_quat[task.goal_bid])
 
     def render(i, r, trace):

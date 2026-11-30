@@ -55,12 +55,12 @@ MTP_SETTINGS = ("NUM_SAMPLES", "NUM_RANDOMIZATIONS", "PLANNING_FREQUENCY", "PLAN
                 "MAX_SPEED", "SIGMA", "ALPHA", "TEMPERATURE", "NUM_ELITES", "KEEP_ELITES", "BETA", "MAX_STEP", "EE_GOAL_POS")
 
 
-def wandb_group(algorithm):
-    return f"pusht_mtp_{algorithm}"
+def wandb_group(algorithm, robot="fr3"):
+    return f"{'pusht' if robot == 'fr3' else 'pusht_viperx'}_mtp_{algorithm}"
 
 
-def wandb_run_name(run_name):
-    return f"{run_name}_mtp"
+def wandb_run_name(run_name, robot="fr3"):
+    return f"{run_name}_mtp" if robot == "fr3" else f"{run_name}_mtp_viperx"
 
 
 def find_runs(runs_dir, algorithm, checkpoint, training_seeds=None):
@@ -129,6 +129,8 @@ def main():
                         help="Roll the poses of a run out in parallel (batched planner calls) instead of one by one")
     parser.add_argument("--batch-size", type=int, default=10, help="Poses per batched planner call with --parallel-mtp true")
     parser.add_argument("--videos", type=str, default="true", choices=["true", "false"], help="One video per MTP rollout")
+    parser.add_argument("--robot", type=str, default="fr3", choices=["fr3", "viperx"],
+                        help="fr3: PushT (pusht_mjx) | viperx: pusht_viperx (ViperX 300s; its own start-pose sampler)")
     parser.add_argument("--fetch-from-wandb", type=str, default="false", choices=["true", "false"],
                         help="Download the checkpoints of --training-seeds missing in --runs-dir from W&B --wandb-entity/--wandb-project")
     parser.add_argument("--wandb-project", type=str, default="", help="Log every reward's MTP results as a W&B run here (empty: no W&B)")
@@ -157,13 +159,13 @@ def main():
     args.output_dir.mkdir(parents=True, exist_ok=True)
     info = {"runs_dir": str(args.runs_dir), "algorithms": args.algorithms, "checkpoint": args.checkpoint,
             "training_runs": {a: [n for n, _ in r] for a, r in runs.items()}, "poses_seeds": seeds,
-            "success_threshold": args.success_threshold, "success_mode": args.success_mode, "parallel_mtp": parallel,
+            "success_threshold": args.success_threshold, "success_mode": args.success_mode, "parallel_mtp": parallel, "robot": args.robot,
             "mtp": {name.lower(): getattr(mtp_runner, name) for name in MTP_SETTINGS}}
     with open(args.output_dir / "evaluation_info.json", "w") as f:
         json.dump(info, f, indent=2)
     print(f"SUCCESS: {describe(args.success_mode, args.success_threshold)}")
 
-    t_config = poses_from_seeds(seeds, args.output_dir)
+    t_config = poses_from_seeds(seeds, args.output_dir, args.robot)
     print(f"{len(t_config)} start poses from seeds {seeds} -> {args.output_dir / 't_config.npy'}")
 
     summary = []
@@ -176,18 +178,19 @@ def main():
             wandb_run = None
             if args.wandb_project:
                 import wandb
-                wandb_run = wandb.init(entity=args.wandb_entity, project=args.wandb_project, group=wandb_group(algo),
-                                       name=wandb_run_name(run_name), job_type="mtp", dir=str(args.output_dir),
+                wandb_run = wandb.init(entity=args.wandb_entity, project=args.wandb_project, group=wandb_group(algo, args.robot),
+                                       name=wandb_run_name(run_name, args.robot), job_type="mtp", dir=str(args.output_dir),
                                        config={**info, "algorithm": algo, "source_run": "-" if baseline else run_name,
                                                "checkpoint_file": checkpoint_name, "cost": cost})
                 with open(args.output_dir / "wandb_runs.txt", "a") as f:
-                    f.write(f"{wandb_run_name(run_name)} {wandb_run.id}\n")
+                    f.write(f"{wandb_run_name(run_name, args.robot)} {wandb_run.id}\n")
             print(f"RUNNING MTP WITH {'ITS ORIGINAL COST (BASELINE)' if baseline else f'THE {algo.upper()} REWARD OF {run_name} ({checkpoint_name})'}"
                   f" FROM {len(t_config)} POSES{' IN PARALLEL' if parallel else ''}")
             results = run_mtp(t_config, checkpoint_path=checkpoint, seeds=seeds, success_threshold=args.success_threshold,
                               output_dir=run_dir, algorithm=None if baseline else algo, parallel=parallel,
                               batch_size=args.batch_size, success_mode=args.success_mode, videos=args.videos == "true",
-                              video_title="MTP original cost (baseline)" if baseline else f"{algo.upper()} reward of {run_name}")
+                              video_title="MTP original cost (baseline)" if baseline else f"{algo.upper()} reward of {run_name}",
+                              robot=args.robot)
             run_summary = summarise(results)
             summary.append({"algorithm": algo, "run": run_name, "checkpoint": checkpoint_name, **run_summary})
             write_csv(args.output_dir / "summary.csv", summary)   # after every run, so a crash keeps what is done

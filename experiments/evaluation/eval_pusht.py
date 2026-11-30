@@ -1,6 +1,8 @@
 """PushT final evaluation: the deterministic policy from N random T start poses (PushT's own sampler, within 0.2 m of the goal),
 pose seeds start .. start + N - 1 (the same poses for every run); an episode ends as in training (success: position and
-orientation error both below the env's success_threshold, the horizon, or divergence)."""
+orientation error both below the env's success_threshold, the horizon, or divergence). env_name: pusht_mjx (the FR3, the paper's
+PushT) or pusht_viperx (the ViperX 300s; its own start-pose sampler, the reachable square around the goal, and a T pushed off its
+smaller table ends the episode as a failure), with the matching paper-style render model for the videos."""
 import csv
 import json
 
@@ -17,9 +19,12 @@ from success import iou
 N_EPISODES = 512
 
 
-def evaluate(checkpoint, env_args, out_dir, n_episodes=N_EPISODES, seed_start=0, n_videos=10):
+RENDER_TASKS = {"pusht_mjx": "pusht", "pusht_viperx": "pusht_viperx"}   # render_style.paper_model task of each env
+
+
+def evaluate(checkpoint, env_args, out_dir, n_episodes=N_EPISODES, seed_start=0, n_videos=10, env_name="pusht_mjx"):
     ckpt, config = load_checkpoint(checkpoint)
-    env, env_config = build_env("pusht_mjx", env_args, n_episodes)
+    env, env_config = build_env(env_name, env_args, n_episodes)
     seeds = list(range(seed_start, seed_start + n_episodes))
     keys = jnp.stack([jax.random.PRNGKey(s) for s in seeds])
     state = jax.vmap(lambda s: env._reset(s, force_random=True))(env.reset(keys, True))
@@ -69,7 +74,7 @@ def evaluate(checkpoint, env_args, out_dir, n_episodes=N_EPISODES, seed_start=0,
 
     videos = []
     if k > 0:   # rendered offline from the recorded joint states with the paper-style model (render_style.py; same joints)
-        rm = paper_model("pusht")
+        rm = paper_model(RENDER_TASKS[env_name])
         renderer = mujoco.Renderer(rm, VIDEO_H, VIDEO_W)
         data = mujoco.MjData(rm)
         data.mocap_pos[:] = np.asarray(env.mocap_pos); data.mocap_quat[:] = np.asarray(env.mocap_quat)

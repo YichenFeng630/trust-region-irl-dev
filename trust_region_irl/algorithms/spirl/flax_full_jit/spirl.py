@@ -1070,18 +1070,24 @@ class SPIRL:
                 config.algorithm[key] = value
         model = SPIRL(config, train_env, eval_env, run_path, writer)
 
+        # Retraining (PPO from scratch on the frozen reward) needs only the reward: restore just the encoder (discriminator)
+        # and the corrected reward, so the reward also loads into an env whose observation size differs from the training
+        # env's (e.g. pusht_viperx, 20-D, from a pusht_mjx checkpoint, 24-D: the policy and critic would not fit there).
+        # The reward reads only the env's encoder_input_indices (embodiment-free), so its networks fit both.
+        reward_only = bool(config.algorithm.retraining)
         target = {
-            "policy": model.policy_state,
-            "critic": model.critic_state,
             "discriminator": model.discriminator_state,
             "corrected_reward": model.corrected_reward_state,
         }
+        if not reward_only:
+            target = {"policy": model.policy_state, "critic": model.critic_state, **target}
         restore_args = orbax_utils.restore_args_from_target(target)
         checkpointer = orbax.checkpoint.PyTreeCheckpointer()
-        checkpoint = checkpointer.restore(checkpoint_dir, item=target, restore_args=restore_args)
+        checkpoint = checkpointer.restore(checkpoint_dir, item=target, restore_args=restore_args, partial_restore=reward_only)
 
-        model.policy_state = checkpoint["policy"]
-        model.critic_state = checkpoint["critic"]
+        if not reward_only:
+            model.policy_state = checkpoint["policy"]
+            model.critic_state = checkpoint["critic"]
         model.discriminator_state = checkpoint["discriminator"]
         model.corrected_reward_state = checkpoint["corrected_reward"]
 

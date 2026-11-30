@@ -1,0 +1,153 @@
+<mujoco model="vx300s_pusher">
+  <!-- Trossen ViperX 300s for PushT, from MuJoCo Menagerie trossen_vx300s (commit 4c358ef, BSD-3, assets/LICENSE_trossen_vx300s):
+       kinematics, inertials, meshes and joint dynamics as there; changed for PushT, as pusht_mjx's fr3_vel_mjx_free.xml does for the FR3:
+       * 5 actuated joints (waist, shoulder, elbow, forearm_roll, wrist_angle) with velocity actuators (the IK commands joint
+         velocities); wrist_rotate is fixed at 0 and the fingers are fixed closed (visual only)
+       * the FR3 env's pusher: a black stick (box) with a 1.5 cm sphere "ee" (body ee_frame) at its tip, same contact parameters,
+         held between the fingers along the gripper's x axis
+       * collisions: capsules approximating the links (the FR3 file does the same for MJX), which only the T touches (conaffinity 2)
+       * gravity compensation on every body, as the FR3 -->
+  <compiler angle="radian" meshdir="assets" texturedir="assets" autolimits="true"/>
+
+  <asset>
+    <!-- satin charcoal instead of Menagerie's black texture (the paper look; render_style.VIPERX) -->
+    <material name="black" rgba="0.22 0.22 0.24 1" specular="0.35" shininess="0.6"/>
+
+    <mesh file="vx300s_1_base.stl" scale="0.001 0.001 0.001"/>
+    <mesh file="vx300s_2_shoulder.stl" scale="0.001 0.001 0.001"/>
+    <mesh file="vx300s_3_upper_arm.stl" scale="0.001 0.001 0.001"/>
+    <mesh file="vx300s_4_upper_forearm.stl" scale="0.001 0.001 0.001"/>
+    <mesh file="vx300s_5_lower_forearm.stl" scale="0.001 0.001 0.001"/>
+    <mesh file="vx300s_6_wrist.stl" scale="0.001 0.001 0.001"/>
+    <mesh file="vx300s_7_gripper.stl" scale="0.001 0.001 0.001"/>
+    <mesh file="vx300s_8_gripper_prop.stl" scale="0.001 0.001 0.001"/>
+    <mesh file="vx300s_9_gripper_bar.stl" scale="0.001 0.001 0.001"/>
+    <mesh file="vx300s_10_gripper_finger.stl" scale="0.001 0.001 0.001"/>
+  </asset>
+
+  <default>
+    <default class="vx300s">
+      <!-- armature 0.195 on every joint, as pusht_mjx's FR3 (fr3_vel_mjx_free.xml): the ViperX's light joints (Menagerie:
+           armature 0-0.072, tuned for 2 ms steps) made the velocity servos overshoot at PushT's 25 ms timestep -->
+      <joint axis="0 1 0" armature="0.195"/>
+      <!-- velocity servos (as pusht_mjx's FR3); ctrlrange = joint speed limit (rad/s), forcerange as Menagerie's position servos.
+           kv 12 = the damping of the PD law the controller realises (environment.py: kp 150, kd 12); stiffer velocity servos
+           (kv 50) let the pusher's height jitter by ~9 mm std under MTP-like command jumps, this ~2.3 mm (FR3: ~1.9 mm) -->
+      <velocity ctrllimited="true" ctrlrange="-3.14 3.14" kv="12" forcerange="-35 35"/>
+      <default class="waist">
+        <joint axis="0 0 1" range="-3.14158 3.14158" damping="2.86"/>
+      </default>
+      <default class="shoulder">
+        <joint range="-1.85005 1.25664" frictionloss="0.06" damping="6.25"/>
+        <velocity forcerange="-57 57"/>
+      </default>
+      <default class="elbow">
+        <joint range="-1.76278 1.6057" frictionloss="1.74" damping="8.15"/>
+        <velocity forcerange="-25 25"/>
+      </default>
+      <default class="forearm_roll">
+        <joint axis="1 0 0" range="-3.14158 3.14158" damping="3.07"/>
+        <velocity forcerange="-10 10"/>
+      </default>
+      <default class="wrist_angle">
+        <joint range="-1.8675 2.23402" damping="1.18"/>
+      </default>
+      <default class="visual">
+        <geom type="mesh" contype="0" conaffinity="0" density="0" group="2" material="black"/>
+      </default>
+      <default class="collision">
+        <geom type="capsule" group="3" contype="0" conaffinity="2" mass="0" density="0"/>
+      </default>
+    </default>
+  </default>
+
+  <worldbody>
+    <!-- base on the floor right behind the board's near edge (board: x 0.29-0.71, y -0.21-0.21; the base mesh reaches 0.102 m
+         in front of its origin): every board point is reachable with the pusher vertical at the working height (checked by IK) -->
+    <body name="base_link" pos="0.185 0 0" childclass="vx300s" gravcomp="1">
+      <inertial pos="-0.0534774 -0.000562575 0.0205961" quat="-0.00292324 0.712517 0.00480387 0.701633" mass="0.969034"
+        diaginertia="0.0071633 0.00602451 0.00169819"/>
+      <geom quat="1 0 0 1" class="visual" mesh="vx300s_1_base"/>
+      <body name="shoulder_link" pos="0 0 0.079" gravcomp="1">
+        <inertial pos="0.000259233 -3.3552e-06 0.0116129" quat="-0.476119 0.476083 0.52279 0.522826" mass="0.798614"
+          diaginertia="0.00120156 0.00113744 0.0009388"/>
+        <joint name="waist" class="waist"/>
+        <geom pos="0 0 -0.003" quat="1 0 0 1" class="visual" mesh="vx300s_2_shoulder"/>
+        <body name="upper_arm_link" pos="0 0 0.04805" gravcomp="1">
+          <inertial pos="0.0206949 4e-10 0.226459" quat="0 0.0728458 0 0.997343" mass="0.792592"
+            diaginertia="0.00911338 0.008925 0.000759317"/>
+          <joint name="shoulder" class="shoulder"/>
+          <geom quat="1 0 0 1" class="visual" mesh="vx300s_3_upper_arm"/>
+          <geom class="collision" fromto="0 0 0.04 0.05955 0 0.3" size="0.035"/>
+          <body name="upper_forearm_link" pos="0.05955 0 0.3" gravcomp="1">
+            <inertial pos="0.105723 0 0" quat="-0.000621631 0.704724 0.0105292 0.709403" mass="0.322228"
+              diaginertia="0.00144107 0.00134228 0.000152047"/>
+            <joint name="elbow" class="elbow"/>
+            <geom class="visual" mesh="vx300s_4_upper_forearm"/>
+            <geom class="collision" fromto="0 0 0 0.2 0 0" size="0.03"/>
+            <body name="lower_forearm_link" pos="0.2 0 0" gravcomp="1">
+              <inertial pos="0.0513477 0.00680462 0" quat="-0.702604 -0.0796724 -0.702604 0.0796724" mass="0.414823"
+                diaginertia="0.0005911 0.000546493 0.000155707"/>
+              <joint name="forearm_roll" class="forearm_roll"/>
+              <geom quat="0 1 0 0" class="visual" mesh="vx300s_5_lower_forearm"/>
+              <geom class="collision" fromto="0 0 0 0.1 0 0" size="0.03"/>
+              <body name="wrist_link" pos="0.1 0 0" gravcomp="1">
+                <inertial pos="0.046743 -7.6652e-06 0.010565" quat="-0.00100191 0.544586 0.0026583 0.8387"
+                  mass="0.115395" diaginertia="5.45707e-05 4.63101e-05 4.32692e-05"/>
+                <joint name="wrist_angle" class="wrist_angle"/>
+                <geom quat="1 0 0 1" class="visual" mesh="vx300s_6_wrist"/>
+                <geom class="collision" fromto="0 0 0 0.06 0 0" size="0.03"/>
+                <!-- wrist_rotate fixed at 0 -->
+                <body name="gripper_link" pos="0.069744 0 0" gravcomp="1">
+                  <inertial pos="0.0395662 -2.56311e-07 0.00400649" quat="0.62033 0.619916 -0.339682 0.339869"
+                    mass="0.251652" diaginertia="0.000689546 0.000650316 0.000468142"/>
+                  <geom pos="-0.02 0 0" quat="1 0 0 1" class="visual" mesh="vx300s_7_gripper"/>
+                  <geom pos="-0.020175 0 0" quat="1 0 0 1" class="visual" mesh="vx300s_9_gripper_bar"/>
+                  <geom class="collision" fromto="-0.02 0 0 0.05 0 0" size="0.035"/>
+                  <body name="gripper_prop_link" pos="0.0485 0 0" gravcomp="1">
+                    <inertial pos="0.002378 2.85e-08 0" quat="0 0 0.897698 0.440611" mass="0.008009"
+                      diaginertia="4.2979e-06 2.8868e-06 1.5314e-06"/>
+                    <geom pos="-0.0685 0 0" quat="1 0 0 1" class="visual" mesh="vx300s_8_gripper_prop"/>
+                  </body>
+                  <!-- fingers fixed closed on the stick (Menagerie's slide joints at their closed limit, 0.021 m) -->
+                  <body name="left_finger_link" pos="0.0687 0.021 0" gravcomp="1">
+                    <inertial pos="0.017344 -0.0060692 0" quat="0.449364 0.449364 -0.54596 -0.54596" mass="0.034796"
+                      diaginertia="2.48003e-05 1.417e-05 1.20797e-05"/>
+                    <geom pos="-0.0404 -0.0575 0" quat="-1 1 -1 1" class="visual" mesh="vx300s_10_gripper_finger"/>
+                  </body>
+                  <body name="right_finger_link" pos="0.0687 -0.021 0" gravcomp="1">
+                    <inertial pos="0.017344 0.0060692 0" quat="0.44937 -0.44937 0.545955 -0.545955" mass="0.034796"
+                      diaginertia="2.48002e-05 1.417e-05 1.20798e-05"/>
+                    <geom pos="-0.0404 0.0575 0" quat="1 1 1 1" class="visual" mesh="vx300s_10_gripper_finger"/>
+                  </body>
+                  <!-- the FR3 env's pusher, its z axis along the gripper's x axis (pointing out of the fingers) -->
+                  <body name="pusher" pos="0.05 0 0" quat="0.7071068 0 0.7071068 0" gravcomp="1">
+                    <geom type="box" size="0.01 0.01 0.0625" pos="0 0 0.0625" rgba="0.0 0.0 0.0 1"/>
+                    <body name="ee_frame" pos="0 0 0.125" gravcomp="1">
+                      <geom type="sphere" name="ee" size="0.015" pos="0 0 0" rgba="0 0 0 1" friction="0.1"
+                        solref="0.03 1.1" solimp="0.85 0.95 0.002 0.5 2" condim="3"/>
+                      <site name="ee_site" pos="0 0 0.0" size="0.015" rgba="0 0 0 1"/>
+                    </body>
+                  </body>
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+
+  <actuator>
+    <velocity class="waist" name="vel_waist" joint="waist"/>
+    <velocity class="shoulder" name="vel_shoulder" joint="shoulder"/>
+    <velocity class="elbow" name="vel_elbow" joint="elbow"/>
+    <velocity class="forearm_roll" name="vel_forearm_roll" joint="forearm_roll"/>
+    <velocity class="wrist_angle" name="vel_wrist_angle" joint="wrist_angle"/>
+  </actuator>
+
+  <sensor>
+    <framepos name="ee_frame_pos" objtype="body" objname="ee_frame"/>
+    <framequat name="ee_frame_quat" objtype="body" objname="ee_frame"/>
+  </sensor>
+</mujoco>

@@ -5,6 +5,7 @@ and retrain_job.sh at the end of every job, on the run's best and latest checkpo
 The env is the run's: the env's default_config with the job's --environment.* overrides (ENV_ARGS), Warp backend; the policy
 is the deterministic mean action, built by the checkpoint's own algorithm. Per task (eval_<task>.py):
     pusht_mjx        512 random T start poses (pose seeds 0-511), success as in training
+    pusht_viperx     the same with the ViperX 300s (its own reachable-square start sampler; off-table pushes end as failures)
     pizza_dr_mjx     the one deterministic episode of the fixed pizza, full horizon (no wander cut)
     balance_fr3_mjx  512 fixed random episodes (PRNGKey(2026)), ball lost ends an episode as in training; per goal family
 
@@ -21,7 +22,8 @@ from pathlib import Path
 
 from eval_common import find_checkpoint
 
-EVALUATORS = {"pusht_mjx": "eval_pusht", "pizza_dr_mjx": "eval_pizza", "balance_fr3_mjx": "eval_balance"}
+EVALUATORS = {"pusht_mjx": "eval_pusht", "pizza_dr_mjx": "eval_pizza", "balance_fr3_mjx": "eval_balance",
+              "pusht_viperx": "eval_pusht"}   # PushT with the ViperX 300s: the PushT evaluation on its env
 
 
 def main():
@@ -35,6 +37,9 @@ def main():
     p.add_argument("--wandb-entity", default="trirl")
     args = p.parse_args()
     evaluate = import_module(EVALUATORS[args.env_name]).evaluate
+    if args.env_name == "pusht_viperx":
+        from functools import partial
+        evaluate = partial(evaluate, env_name="pusht_viperx")
 
     run = None
     if args.wandb_run_id:

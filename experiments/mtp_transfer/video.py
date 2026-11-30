@@ -50,9 +50,9 @@ class PaperVideos:
     """write(path, qpos_trace, label): one video of a rollout, replayed in the paper-style model at fps frames per second
     (one frame per recorded state; fps = 1 / simulated seconds between two recorded states, for real-time playback)."""
 
-    def __init__(self, fps, mocap_pos=None, mocap_quat=None):
+    def __init__(self, fps, render_task="pusht", mocap_pos=None, mocap_quat=None):
         self.fps = float(fps)
-        self.model = paper_model("pusht")
+        self.model = paper_model(render_task)   # "pusht" (FR3) | "pusht_viperx" (ViperX)
         self.renderer = mujoco.Renderer(self.model, VIDEO_H, VIDEO_W)
         self.data = mujoco.MjData(self.model)
         if mocap_pos is not None:

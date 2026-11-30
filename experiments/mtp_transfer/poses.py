@@ -18,6 +18,9 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))   # repository root: trust_region_irl
 
 from trust_region_irl.environments.pusht_mjx.environment import PushT
+from trust_region_irl.environments.pusht_viperx.environment import PushTViperX
+
+ENVS = {"fr3": PushT, "viperx": PushTViperX}   # viperx: pusht_viperx's sampler (only starts the ViperX can solve)
 
 
 def initial_states(env, seeds):
@@ -33,11 +36,11 @@ def block_poses(state):
     return np.stack([qpos[:, 0], qpos[:, 1], angle], axis=1)
 
 
-def poses_from_seeds(seeds, output_dir=None):
+def poses_from_seeds(seeds, output_dir=None, robot="fr3"):
     """(len(seeds), 3) start poses [x, y, angle] (world frame), one per seed (strings or ints). With output_dir, also
     saves initial_poses.csv and t_config.npy there (the same files as the policy evaluation)."""
     seeds = [int(s) for s in seeds]
-    env = PushT(render=False, success_threshold=0.0)
+    env = ENVS[robot](render=False, success_threshold=0.0)
     poses = block_poses(initial_states(env, seeds))
     if output_dir is not None:
         output_dir = Path(output_dir)

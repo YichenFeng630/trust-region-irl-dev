@@ -4,7 +4,8 @@ Studio look, matched to the user's reference frame (logs/render_preview/referenc
 backdrop (sky and floor in the same tone, no tiles, no horizon), a matte off-white table slab, a terracotta T with a pale
 translucent terracotta goal, a white / charcoal FR3, soft lighting (one shadow-casting key light, raised ambient), 8x
 multisampling, 8k shadow maps, and a high three-quarter free camera (paper_camera). Balance: aluminium plate, terracotta ball,
-pale goal. Joints, bodies and geoms are unchanged, so a qpos recorded from the training env replays as is (checked: same nq).
+pale goal. PushT with the ViperX 300s (pusht_viperx): the PushT look, the all-black ViperX in satin charcoal (untextured, so the
+links keep their shading). Joints, bodies and geoms are unchanged, so a qpos recorded from the training env replays as is (checked: same nq).
 """
 from pathlib import Path
 
@@ -12,6 +13,7 @@ import mujoco
 
 ENV_DIR = Path(__file__).resolve().parents[2] / "trust_region_irl" / "environments"
 SCENES = {"pusht": ENV_DIR / "pusht_mjx" / "data" / "scene_mjx_free.xml",
+          "pusht_viperx": ENV_DIR / "pusht_viperx" / "data" / "scene_mjx_free.xml",
           "balance": ENV_DIR / "balance_fr3_mjx" / "data" / "balance_fr3_model.xml"}
 VIDEO_W, VIDEO_H = 1280, 720
 
@@ -21,7 +23,9 @@ TERRACOTTA = (0.78, 0.37, 0.21, 1.0)                 # the T (and the balance ba
 GOAL = (0.93, 0.66, 0.56, 0.42)                      # pale translucent terracotta
 ROBOT = {"white": ((0.93, 0.93, 0.92, 1.0), 0.3, 0.5), "black": ((0.10, 0.10, 0.11, 1.0), 0.3, 0.5), "gray": ((0.78, 0.78, 0.79, 1.0), 0.3, 0.5)}
 # free cameras: (lookat, distance, azimuth, elevation)
-CAMERAS = {"pusht": ((0.40, 0.0, 0.28), 1.75, 205.0, -32.0), "balance": ((0.30, 0.0, 0.40), 1.9, 205.0, -28.0)}
+CAMERAS = {"pusht": ((0.40, 0.0, 0.28), 1.75, 205.0, -32.0), "pusht_viperx": ((0.47, 0.0, 0.12), 1.1, 150.0, -32.0),
+           "balance": ((0.30, 0.0, 0.40), 1.9, 205.0, -28.0)}
+VIPERX = ((0.22, 0.22, 0.24, 1.0), 0.35, 0.6)       # pusht_viperx: satin charcoal for the all-black ViperX (material "black")
 
 
 def paper_camera(task):
@@ -34,7 +38,8 @@ def paper_camera(task):
 
 
 def _material(spec, name, rgba, specular=0.3, shininess=0.5, reflectance=0.0):
-    m = spec.add_material()
+    # update the material if the scene defines it already (pusht_viperx's scene carries the paper look itself), else add it
+    m = next((m for m in spec.materials if m.name == name), None) or spec.add_material()
     m.name, m.rgba, m.specular, m.shininess, m.reflectance = name, list(rgba), specular, shininess, reflectance
     return name
 
@@ -76,18 +81,21 @@ def paper_model(task):
         light.castshadow = False
     for name, pos, target, diffuse, shadow in (("paper_key", (1.2, 1.3, 2.4), (0.45, 0.0, 0.0), 0.55, True),
                                                ("paper_fill", (1.6, -1.2, 1.2), (0.45, 0.0, 0.0), 0.12, False)):
-        light = spec.worldbody.add_light()
+        light = next((l for l in spec.lights if l.name == name), None) or spec.worldbody.add_light()   # the scene may define it already
         light.name, light.pos, light.dir = name, list(pos), [t - p for t, p in zip(target, pos)]
         light.type = mujoco.mjtLightType.mjLIGHT_DIRECTIONAL
         light.diffuse, light.specular, light.castshadow = [diffuse] * 3, [0.25 if shadow else 0.05] * 3, shadow
 
     # robot: satin finish
     for m in spec.materials:
-        if m.name in ROBOT:
+        if task == "pusht_viperx" and m.name == "black":   # the whole ViperX: untextured satin charcoal
+            m.textures = [""] * len(m.textures)
+            m.rgba, m.specular, m.shininess = list(VIPERX[0]), VIPERX[1], VIPERX[2]
+        elif m.name in ROBOT:
             m.rgba, m.specular, m.shininess = list(ROBOT[m.name][0]), ROBOT[m.name][1], ROBOT[m.name][2]
 
     spec.stat.extent = 2.6   # the shadow map covers the model extent: the wide camera sees floor beyond 1 m (speckles otherwise)
-    if task == "pusht":
+    if task in ("pusht", "pusht_viperx"):
         _material(spec, "paper_tblock", TERRACOTTA, specular=0.12, shininess=0.3)
         for name in ("bottom", "top"):
             _paint(spec, name, "paper_tblock", TERRACOTTA)
