@@ -9,7 +9,9 @@
 # in one batched GPU planner call. The checkpoints missing on disk are downloaded from W&B (the PushT training runs ran in
 # another account). One W&B run per reward: group pusht_mtp_<ALGO>, name <ALGO>_pusht_s<k>_mtp, with the summary, the episode
 # table, one video per pose and the GPU metrics of the job. ALGO=baseline: MTP with its original hand-designed cost instead (no
-# checkpoint; one W&B run, group pusht_mtp_baseline, name baseline_pusht_mtp). Submit from the repo root (launch_paper_mtp.sh does).
+# checkpoint; one W&B run, group pusht_mtp_baseline, name baseline_pusht_mtp). ROBOT=viperx: the same with the ViperX 300s (pusht_viperx
+# scene, controller and start-pose sampler; group pusht_viperx_mtp_<ALGO>, name <ALGO>_pusht_s<k>_mtp_viperx, baseline baseline_pusht_mtp_viperx).
+# Submit from the repo root (launch_paper_mtp.sh / launch_viperx_mtp.sh do).
 #
 #   ALGO=spirl POSE_SEEDS="0 1 2 3 4 5 6 7 8 9" TRAINING_SEEDS="0 1 2 3 4" PROJECT=RSS_abstract_experiment \
 #   sbatch -t 04:00:00 --gres=gpu:rtx3090:1 scripts/slurm/mtp_job.sh
@@ -17,23 +19,24 @@
 # Variables: ALGO (required: airl | trirl | spirl | baseline), POSE_SEEDS (space-separated, default 0-9), TRAINING_SEEDS (space-separated,
 # default 0-4), CHECKPOINT (latest), SUCCESS_THRESHOLD (0.05), SUCCESS_MODE (AND), PROJECT (RSS_abstract_experiment),
 # WANDB_ENTITY (RSS_TRIRL), SOURCE_PROJECT (W&B project of the training runs, default PROJECT), RUNS_DIR (where the checkpoints are
-# kept / downloaded to, default experiments/runs/SOURCE_PROJECT), OUTPUT_DIR (experiments/mtp_transfer_results/pusht_mtp_<ALGO>);
-# see scripts/slurm/common.sh.
+# kept / downloaded to, default experiments/runs/SOURCE_PROJECT), ROBOT (fr3 | viperx, default fr3),
+# OUTPUT_DIR (experiments/mtp_transfer_results/pusht_mtp_<ALGO>, ROBOT=viperx: pusht_viperx_mtp_<ALGO>); see scripts/slurm/common.sh.
 source "${REPO:-${SLURM_SUBMIT_DIR:-$PWD}}/scripts/slurm/common.sh"   # REPO (exported) lets jobs be submitted from anywhere
 : "${ALGO:?set ALGO to airl, trirl, spirl or baseline}"
 POSE_SEEDS=${POSE_SEEDS:-"0 1 2 3 4 5 6 7 8 9"}; TRAINING_SEEDS=${TRAINING_SEEDS:-"0 1 2 3 4"}; CHECKPOINT=${CHECKPOINT:-latest}
 SUCCESS_THRESHOLD=${SUCCESS_THRESHOLD:-0.05}; SUCCESS_MODE=${SUCCESS_MODE:-AND}
 PROJECT=${PROJECT:-RSS_abstract_experiment}; WANDB_ENTITY=${WANDB_ENTITY:-RSS_TRIRL}
 SOURCE_PROJECT=${SOURCE_PROJECT:-$PROJECT}; RUNS_DIR=${RUNS_DIR:-$REPO/experiments/runs/$SOURCE_PROJECT}
-OUTPUT_DIR=${OUTPUT_DIR:-$REPO/experiments/mtp_transfer_results/pusht_mtp_$ALGO}
+ROBOT=${ROBOT:-fr3}; case $ROBOT in fr3) TASK=pusht ;; viperx) TASK=pusht_viperx ;; *) echo "unknown ROBOT $ROBOT (fr3 | viperx)"; exit 1 ;; esac
+OUTPUT_DIR=${OUTPUT_DIR:-$REPO/experiments/mtp_transfer_results/${TASK}_mtp_$ALGO}
 export MUJOCO_GL=egl   # headless rendering of the videos
-LOG=$LOG_DIR/${SLURM_JOB_NAME:-pusht_mtp_$ALGO}_${SLURM_JOB_ID}.console
-echo "$(describe) | MTP with the $ALGO rewards of training seeds [$TRAINING_SEEDS] ($CHECKPOINT) | pose seeds [$POSE_SEEDS] | console $LOG"
+LOG=$LOG_DIR/${SLURM_JOB_NAME:-${TASK}_mtp_$ALGO}_${SLURM_JOB_ID}.console
+echo "$(describe) | robot $ROBOT | MTP with the $ALGO rewards of training seeds [$TRAINING_SEEDS] ($CHECKPOINT) | pose seeds [$POSE_SEEDS] | console $LOG"
 GPU_CSV=${LOG%.console}.gpu.csv; gpu_monitor_start "$GPU_CSV"   # nvidia-smi every 5 s, to every W&B run of the job at the end (common.sh)
 rm -f "$OUTPUT_DIR/wandb_runs.txt"
 cd "$REPO/experiments/mtp_transfer"
 python -u run_mtp_transfer.py --algorithms "$ALGO" --seeds $POSE_SEEDS --training-seeds $TRAINING_SEEDS --checkpoint "$CHECKPOINT" \
-  --success-threshold "$SUCCESS_THRESHOLD" --success-mode "$SUCCESS_MODE" --parallel-mtp true --videos true \
+  --success-threshold "$SUCCESS_THRESHOLD" --success-mode "$SUCCESS_MODE" --parallel-mtp true --videos true --robot "$ROBOT" \
   --fetch-from-wandb true --wandb-project "$PROJECT" --wandb-entity "$WANDB_ENTITY" --source-wandb-project "$SOURCE_PROJECT" --runs-dir "$RUNS_DIR" \
   --output-dir "$OUTPUT_DIR" > "$LOG" 2>&1
 RC=$?
