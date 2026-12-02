@@ -14,7 +14,8 @@ import mujoco
 ENV_DIR = Path(__file__).resolve().parents[2] / "trust_region_irl" / "environments"
 SCENES = {"pusht": ENV_DIR / "pusht_mjx" / "data" / "scene_mjx_free.xml",
           "pusht_viperx": ENV_DIR / "pusht_viperx" / "data" / "scene_mjx_free.xml",
-          "balance": ENV_DIR / "balance_fr3_mjx" / "data" / "balance_fr3_model.xml"}
+          "balance": ENV_DIR / "balance_fr3_mjx" / "data" / "balance_fr3_model.xml",
+          "pizza": ENV_DIR / "pizza_dr_mjx" / "data" / "scene_mjx_pizza.xml"}
 VIDEO_W, VIDEO_H = 1280, 720
 
 BACKDROP = (0.895, 0.89, 0.875)                     # seamless warm light grey (sky = floor)
@@ -24,7 +25,7 @@ GOAL = (0.93, 0.66, 0.56, 0.42)                      # pale translucent terracot
 ROBOT = {"white": ((0.93, 0.93, 0.92, 1.0), 0.3, 0.5), "black": ((0.10, 0.10, 0.11, 1.0), 0.3, 0.5), "gray": ((0.78, 0.78, 0.79, 1.0), 0.3, 0.5)}
 # free cameras: (lookat, distance, azimuth, elevation)
 CAMERAS = {"pusht": ((0.40, 0.0, 0.28), 1.75, 205.0, -32.0), "pusht_viperx": ((0.47, 0.0, 0.12), 1.1, 150.0, -32.0),
-           "balance": ((0.30, 0.0, 0.40), 1.9, 205.0, -28.0)}
+           "balance": ((0.30, 0.0, 0.40), 1.9, 205.0, -28.0), "pizza": ((0.45, 0.0, 0.20), 1.45, 205.0, -38.0)}
 VIPERX = ((0.22, 0.22, 0.24, 1.0), 0.35, 0.6)       # pusht_viperx: satin charcoal for the all-black ViperX (material "black")
 
 
@@ -115,4 +116,7 @@ def paper_model(task):
         _paint(spec, "block_ball", "paper_ball", TERRACOTTA)
         _material(spec, "paper_goal", GOAL, specular=0.0, shininess=0.0)
         _paint(spec, "goal_ball", "paper_goal", GOAL)
+    elif task == "pizza":   # the board in a light wood; the pizza itself (its centre and radius are env settings) is drawn by the caller
+        _material(spec, "paper_board", (0.86, 0.76, 0.60, 1.0), specular=0.05, shininess=0.1)
+        _paint(spec, "board_disc", "paper_board", (0.86, 0.76, 0.60, 1.0))
     return spec.compile()

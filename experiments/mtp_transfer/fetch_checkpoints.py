@@ -4,14 +4,15 @@ The paper's PushT training runs ran in one account (docs/team_launch.md), and th
 but every run uploads its latest and best models to W&B (SPIRL: <name>.model.zip, AIRL / TRIRL: <name>.model). They are
 saved where the training would have written them:
     RUNS_DIR/pusht_<algo>/<algo>_pusht_s<k>/models/<checkpoint>.model[.zip]
+(suffix, e.g. _k3: the variant runs pusht_<algo><suffix>/<algo>_pusht_s<k><suffix>)
 """
 from pathlib import Path
 
 MODEL_FILE_NAMES = ("{checkpoint}.model.zip", "{checkpoint}.model")   # SPIRL, AIRL / TRIRL
 
 
-def local_checkpoint(runs_dir, algorithm, run_name, checkpoint):
-    models = Path(runs_dir) / f"pusht_{algorithm}" / run_name / "models"
+def local_checkpoint(runs_dir, algorithm, run_name, checkpoint, suffix=""):
+    models = Path(runs_dir) / f"pusht_{algorithm}{suffix}" / run_name / "models"
     for pattern in MODEL_FILE_NAMES:
         path = models / pattern.format(checkpoint=checkpoint)
         if path.is_file():
@@ -19,15 +20,15 @@ def local_checkpoint(runs_dir, algorithm, run_name, checkpoint):
     return None
 
 
-def fetch_checkpoints(runs_dir, algorithm, training_seeds, checkpoint, entity, project):
+def fetch_checkpoints(runs_dir, algorithm, training_seeds, checkpoint, entity, project, suffix=""):
     """Make sure RUNS_DIR holds <checkpoint> of every <algorithm>_pusht_s<k>; download the missing ones from W&B
     entity/project (the finished run of that name; the newest if there are several). Returns {run_name: path}."""
     import wandb
     api = wandb.Api(timeout=120)
     found = {}
     for k in training_seeds:
-        run_name = f"{algorithm}_pusht_s{k}"
-        path = local_checkpoint(runs_dir, algorithm, run_name, checkpoint)
+        run_name = f"{algorithm}_pusht_s{k}{suffix}"
+        path = local_checkpoint(runs_dir, algorithm, run_name, checkpoint, suffix)
         if path is not None:
             print(f"{run_name}: {path.name} already on disk")
             found[run_name] = path
@@ -43,7 +44,7 @@ def fetch_checkpoints(runs_dir, algorithm, training_seeds, checkpoint, entity, p
         if not candidates:
             raise FileNotFoundError(f"no finished W&B run {entity}/{project}/{run_name} with {' or '.join(sorted(names))}")
         _, run, file = max(candidates, key=lambda c: c[0])
-        models = Path(runs_dir) / f"pusht_{algorithm}" / run_name / "models"
+        models = Path(runs_dir) / f"pusht_{algorithm}{suffix}" / run_name / "models"
         file.download(root=str(models), replace=True)
         path = models / file.name
         if path.stat().st_size != file.size:
