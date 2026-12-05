@@ -1,0 +1,8 @@
+from rl_x.algorithms.algorithm_manager import extract_algorithm_name_from_file, register_algorithm
+from trust_region_irl.algorithms.spirl_supermimic.flax_full_jit.spirl_supermimic import SPIRL_SuperMimic
+from trust_region_irl.algorithms.spirl_supermimic.flax_full_jit.default_config import get_config
+from trust_region_irl.algorithms.spirl_supermimic.flax_full_jit.general_properties import GeneralProperties
+
+
+SPIRL_SUPERMIMIC_FLAX_FULL_JIT = extract_algorithm_name_from_file(__file__)
+register_algorithm(SPIRL_SUPERMIMIC_FLAX_FULL_JIT, get_config, SPIRL_SuperMimic, GeneralProperties)
