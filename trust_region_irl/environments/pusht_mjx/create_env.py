@@ -1,3 +1,4 @@
+from trust_region_irl.environments.pusht_mjx.camera import camera_kwargs
 from trust_region_irl.environments.pusht_mjx.environment import PushT
 from trust_region_irl.environments.pusht_mjx.general_properties import GeneralProperties
 
@@ -17,7 +18,7 @@ def create_train_and_eval_env(config):
                       impl=getattr(config.environment, "impl", "jax"), nr_envs=config.environment.nr_envs,
                       contacts_per_env=getattr(config.environment, "contacts_per_env", 64),
                       ls_iterations=getattr(config.environment, "ls_iterations", 0) or None,
-                      friction=getattr(config.environment, "friction", 0.0))
+                      friction=getattr(config.environment, "friction", 0.0), camera=camera_kwargs(config.environment))
     train_env.general_properties = GeneralProperties
 
     if config.environment.copy_train_env_for_eval:
@@ -28,7 +29,7 @@ def create_train_and_eval_env(config):
                      impl=getattr(config.environment, "impl", "jax"), nr_envs=config.environment.nr_envs,
                      contacts_per_env=getattr(config.environment, "contacts_per_env", 64),
                      ls_iterations=getattr(config.environment, "ls_iterations", 0) or None,
-                     friction=getattr(config.environment, "friction", 0.0))
+                     friction=getattr(config.environment, "friction", 0.0), camera=camera_kwargs(config.environment))
     eval_env.general_properties = GeneralProperties
 
     return train_env, eval_env

@@ -1,12 +1,12 @@
 # Using this codebase
 
 This document covers the environments, algorithms and scripts added on top of the paper release: the robot tasks
-PushT, pizza spreading and ball balancing on the FR3, SPIRL (TRIRL with self-predictive representations, `spirl`; formerly `trirl_ppo_spr`), the MuJoCo
+PushT, pizza spreading and ball balancing on the FR3, a fixed camera for visual PushT, SPIRL (TRIRL with self-predictive representations, `spirl`; formerly `trirl_ppo_spr`), the MuJoCo
 Warp backend, PPO on learned rewards, and the evaluation tools. It explains what every parameter means and how to run
 each part. Installation is in [install.md](install.md).
 
 - [How a run is put together](#how-a-run-is-put-together)
-- [Environments](#environments): [PushT](#pusht-pusht_mjx), [pizza](#pizza-spreading-pizza_dr_mjx), [ball balancing](#ball-balancing-balance_fr3_mjx)
+- [Environments](#environments): [PushT](#pusht-pusht_mjx), [visual PushT](#visual-pusht-a-fixed-camera), [pizza](#pizza-spreading-pizza_dr_mjx), [ball balancing](#ball-balancing-balance_fr3_mjx)
 - [Algorithms](#algorithms): [SPIRL](#spirl-trirl-with-self-predictive-representations-spirlflax_full_jit), [PPO on a learned reward](#ppo-on-a-learned-reward-retraining), [PPO baseline](#ppo-baseline-ppo_bestflax_full_jit)
 - [Runner options](#runner-options)
 - [Running on a Slurm cluster](#running-on-a-slurm-cluster)
@@ -71,6 +71,81 @@ and velocities (7). The reward input of `byol-embodiment-free` is the first 10 e
 | `render`, `device`, `copy_train_env_for_eval` | False, gpu, True | viewer on/off, JAX device, use the training env for evaluation |
 
 The paper runs use no curriculum (`curriculum_success=False`, the default).
+
+### Visual PushT: a fixed camera
+
+`--environment.camera=True` adds a fixed camera to PushT for rewards that read images. It only adds rendering: the
+physics is bit-identical to the state-only model, and with `camera=False` (the default) the model is loaded from the XML as
+before (`tests/test_pusht_camera.py`). The policy and critic still read the state. No algorithm reads images yet; this
+provides the camera, the reward window and a batch renderer.
+
+The camera is a ZED X on a tripod at the table edge opposite the FR3 base, looking down at the goal at 40°. It is
+defined relative to the goal, so the ViperX scene can use the same view. The model gets two cameras with the same pose:
+`zedx_full`, the whole ZED X left image (1920 x 1200, rectified pinhole), for viewing and videos, and `zedx_window`, the
+window around the goal that a visual reward reads. A crop of a pinhole image is itself a pinhole camera with a shifted
+principal point, so rendering `zedx_window` gives the full image cropped to the window and resized, without rendering the
+rest. The window is the smallest rectangle of the given aspect that contains the workspace (goal ± `window_half_extent`,
+table top to the top of the T).
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `camera` | False | add the camera (False: the state-only model, unchanged) |
+| `camera_distance` | 0.55 | horizontal distance from the goal (m), on the side away from the FR3 base |
+| `camera_height` | 0.487 | height above the table (m); 40° down to the goal |
+| `camera_azimuth_deg` | 0 | rotation about the vertical through the goal; 0 = straight across from the base |
+| `camera_intrinsics` | "" | `fx,fy,cx,cy` in pixels (OpenCV convention) at `camera_full_res`; empty = nominal ZED X 2.2 mm lens (80° vertical field of view) |
+| `camera_full_res` | 1920,1200 | full image size |
+| `window_half_extent` | 0.35 | the window shows the goal ± this (m); the start poses are within 0.2 m |
+| `window_res` | 192,96 | window size in pixels, `W,H` or `N` for a square |
+| `camera_goal_marker` | flat | `flat`: the goal drawn as a 1 mm opaque T on the table (a printed target); `hidden`: not drawn |
+
+Why these defaults:
+- **40° down.** At the goal the hand is above the T, so steeper views hide it. Over all demo final states, the T was more than
+  half hidden in 16 % of them at 53° and in 1.5 % at 40° (`scripts/visual/viewpoint_screen.py`, 21 tripod poses).
+- **192 x 96.** Seen from 40°, the workspace is about twice as wide as it is high, so a square window wastes about half its
+  pixels. A small CNN read the T's pose best from 192 x 96 among 128 x 64, 96 x 96, 128 x 128 and 192 x 96. Near the goal,
+  with the hand over the T, 90 % of its yaw errors were within 0.056 rad and of its position errors within 0.7 cm
+  (`scripts/visual/window_probe.py`).
+- **Flat goal marker.** The scene's goal is a T-shaped box with alpha 0.1. MJX-Warp ignores alpha and would draw it as an
+  opaque T over the block.
+
+These are simulation choices. For a real camera, place it by the same rule, calibrate it, and set the calibrated pose and
+`camera_intrinsics`.
+
+**Rendering.** `batch_render.BatchRenderer` renders the cameras with MJX-Warp for a fixed number of worlds:
+
+```python
+from trust_region_irl.environments.pusht_mjx import camera as cam
+from trust_region_irl.environments.pusht_mjx.batch_render import BatchRenderer
+from trust_region_irl.environments.pusht_mjx.demos import demo_episodes
+from trust_region_irl.environments.pusht_mjx.environment import PushT
+
+env = PushT(render=False, impl="warp", nr_envs=1024, camera=dict(cam.DEFAULTS))
+obs = demo_episodes()[0]                     # (T + 1, 24): the states of demo 0, then its true final state
+qpos = cam.qpos_from_observation(obs, env.goal_pos, env.goal_quat, env._arm_qadr_np, env.mj_model.nq)
+images = BatchRenderer(env, nworld=1024).render_qpos(qpos)["zedx_window"]    # (T + 1, 96, 192, 3) uint8
+```
+
+- `render_qpos` renders static scenes from any number of qpos and pads the last batch. `render_data` renders a batch of
+  MJX data. After `env.step`, run `mjx.kinematics` first, because the step leaves the pre-integration body poses in the data.
+- Options: `resolutions={"zedx_full": (480, 300), "zedx_window": (192, 96)}`, `depth=True` (metres along the ray),
+  `without_robot=True` (the scene without the arm, as a no-occlusion reference).
+- An observation determines the frame exactly: `qpos_from_observation` rebuilds the block pose and the arm joints.
+  `demos.demo_episodes()` splits the demo file into its 200 episodes and appends each episode's true final state. The
+  environment resets in the step that ends an episode, so the last frame recorded after that step is the next episode's
+  start.
+
+**Notes.**
+- The `trirl_warp36` environment has warp < 1.12, which cannot draw textures, so the floor is plain. Shadows are off. The
+  geometry matches MuJoCo's OpenGL renderer: the two depth maps agree within 5 mm on 99.95 % of pixels
+  (`scripts/visual/preview_camera.py`).
+- Throughput on an RTX 3090 with the 192 x 96 window: rendering reaches about 9,200 images/s and does not speed up beyond
+  1024 worlds. Physics plus rendering runs at 6,000 env steps/s with 1024 environments and 7,600 with 2048. With 4096
+  environments, physics plus rendering does not fit in 24 GB, so use 2048 environments on 24 GB GPUs and a 48 GB GPU
+  (RTX A6000) for 4096. One rollout of 4096 x 128 window images is 29 GB as uint8, so store qpos and re-render minibatches
+  rather than keeping the images (`scripts/visual/throughput.py`).
+- With `mujoco_warp`'s `create_render_context`, pass `render_rgb` and `render_depth` as per-camera lists: a bare `False`
+  fails.
 
 ### Pizza spreading (`pizza_dr_mjx`)
 
@@ -343,7 +418,8 @@ trust_region_irl/
     ppo_best/             RL-X PPO that keeps best.model (true-reward baseline)
     ...                   the paper's algorithms and baselines
   environments/
-    pusht_mjx/            PushT (FR3, T block); its data/assets hold the FR3 meshes the other tasks link to
+    pusht_mjx/            PushT (FR3, T block); its data/assets hold the FR3 meshes the other tasks link to;
+                          camera.py, batch_render.py, demos.py: the visual PushT camera, Warp batch rendering, demo episodes
     pizza_dr_mjx/         pizza spreading with domain randomisation
     balance_fr3_mjx/      BaMPC ball balancing
     ...                   the paper's environments
@@ -353,5 +429,6 @@ scripts/
   mjwarp/                 Warp vs JAX backend checks for PushT
   pizza/                  workspace sweep, start table, demos, path plots
   balance/                BaMPC tools (bampc/), dataset, checks, evaluation, videos, dynamics sweep
+  visual/                 visual PushT: camera preview and checks, viewpoint screen, window probe, throughput
 experiments/              experiment.py (entry point); runs/ is created here
 ```

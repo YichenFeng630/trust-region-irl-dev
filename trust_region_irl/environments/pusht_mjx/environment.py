@@ -23,6 +23,8 @@ import jax.numpy as jnp
 import mujoco
 from mujoco import mjx
 
+from trust_region_irl.environments.pusht_mjx.camera import build_camera_model
+
 try:   # Data fields MJX-warp shares across worlds (contact buffers, sizes); they must not be selected per world
     from mujoco.mjx.warp.types import DATA_NON_VMAP as _WARP_SHARED
 except ImportError:
@@ -117,7 +119,7 @@ class PushT:
 
     def __init__(self, render, horizon=250, reward_style="mtp_cost",
                  success_threshold=0.1, feature_fn="base", random_TPos = False,
-                 impl="jax", nr_envs=64, contacts_per_env=64, ls_iterations=None, friction=0.0):
+                 impl="jax", nr_envs=64, contacts_per_env=64, ls_iterations=None, friction=0.0, camera=None):
         self.random_TPos = random_TPos
         self.horizon = horizon
         self.reward_style = reward_style
@@ -125,7 +127,13 @@ class PushT:
         self.feature_fn = feature_fn
 
         xml_path = (Path(__file__).resolve().parent / "data" / "scene_mjx_free.xml").as_posix()
-        self.mj_model = mujoco.MjModel.from_xml_path(xml_path)
+        # camera: None = the paper's state-only model, loaded from the XML as before. A dict (camera.camera_kwargs) adds the fixed
+        # ZED X-style camera of visual PushT; the physics is unchanged (camera.py, tests/test_pusht_camera.py).
+        self.camera_info = None
+        if camera is None:
+            self.mj_model = mujoco.MjModel.from_xml_path(xml_path)
+        else:
+            self.mj_model, self.camera_info = build_camera_model(xml_path, **camera)
         # friction > 0: the T-block and table sliding friction (XML: block 0.5, table 0.6; MuJoCo uses the larger of the two
         # geoms, so both are set). 0 = keep the XML values. The paper's transfer runs use 0.05 (slippery: the source policy drops from 86% to 43% success)
         self.friction = float(friction)
