@@ -56,4 +56,13 @@ def get_config(algorithm_name):
     config.reward_type = 'byol-embodiment-free'   # the reward never sees the arm joints (the policy and critic do)
     config.retraining = False
 
+    # Reward history (off in the paper runs): True writes, for every TRIRL iteration, the encoder and the discriminator and corrected thetas
+    # after it, eta and the correction step, and the rewards of a probe batch, to models/reward_history/ (one file per eval/save block plus
+    # init.npz), so reward export rules can be compared after training (scripts/reward_line/reward_history.py)
+    config.save_reward_history = False
+    config.reward_history_probe_size = 256   # rollout states per iteration kept with the history, with the rewards PPO trained on
+    # Retraining only: factor on the learned reward and its absorbing-state value. 0 = zero-reward control (PPO then only sees the
+    # environment reward share, env_reward_frac, and the absorbing-state entropy term paid when the env terminates)
+    config.retrain_learned_reward_scale = 1.0
+
     return config

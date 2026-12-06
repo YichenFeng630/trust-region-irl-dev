@@ -28,6 +28,9 @@ from trust_region_irl.algorithms.spirl.flax_full_jit.data_utils import prepare_e
 
 rlx_logger = logging.getLogger("rl_x")
 
+# The layers the reward z(s) . theta reads (byol.BYOL._reward: the online encoder), kept in the reward history
+REWARD_ENCODER_LAYERS = ("online_enc1", "online_enc_norm", "online_enc2", "online_enc3")
+
 class Batch:
     def __init__(self, states, next_states, actions, rewards, values, terminations, log_probs, advantages, returns):
         self.states = states
@@ -113,6 +116,8 @@ class SPIRL:
         self.target_momentum = config.algorithm.target_momentum
         self.save_every_env_steps = int(float(config.algorithm.get("save_every_env_steps", 0)))   # > 0: also keep a checkpoint every this many env steps (step_<M>M.model), to choose the reward checkpoint afterwards
         self.prediction_steps = config.algorithm.prediction_steps
+        self.save_reward_history = bool(config.algorithm.get("save_reward_history", False))
+        self.reward_history_probe_size = int(config.algorithm.get("reward_history_probe_size", 256))
         self.spr_learning_mode = config.algorithm.spr_learning_mode
         if self.spr_learning_mode not in ["standard", "decaying", "freeze"]:
             raise ValueError("spr_learning_mode is not configured correctly")
@@ -627,6 +632,7 @@ class SPIRL:
                     else:
                         corr_reward_absorbing_state = jnp.asarray(0.0)
 
+                    learned_reward, learned_reward_absorbing = corr_reward, corr_reward_absorbing_state   # before the env-reward mix (reward history)
                     corr_reward = self.env_reward_frac * rewards + (1 - self.env_reward_frac) * corr_reward
                     corr_reward_absorbing_state = (1 - self.env_reward_frac) * corr_reward_absorbing_state # the environment pays no reward in the absorbing state
 
@@ -847,6 +853,33 @@ class SPIRL:
                     }
                     corrected_reward_state = discriminator_state.replace(params=new_params)
 
+                    # Reward history of this iteration (save_reward_history): what PPO trained on is
+                    #   entropy_coef * ((1 - epsilon) * z_{i-1}(s) . theta_corr_{i-1} + epsilon * beta * z_i(s) . theta_disc_i),
+                    # z_i the encoder after this iteration's discriminator update, and the reward a frozen export after this iteration
+                    # gives is entropy_coef * z_i(s) . theta_corr_i. The probe batch (evenly spaced rollout states) keeps both as computed
+                    # here, so a reload can be checked against them.
+                    reward_history = {}
+                    if self.save_reward_history:
+                        n_probe = self.reward_history_probe_size
+                        probe = slice(0, n_probe * max(1, self.batch_size // n_probe), max(1, self.batch_size // n_probe))
+                        probe_states = states.reshape((-1,) + self.os_shape)[probe]
+                        probe_next_states = next_states.reshape((-1,) + self.os_shape)[probe]
+                        probe_actions = actions.reshape((-1,) + self.as_shape)[probe]
+                        reward_history = {
+                            "iteration": combined_learning_iteration_step,
+                            "encoder": {name: corrected_reward_state.params["params"][name] for name in REWARD_ENCODER_LAYERS},
+                            "theta_disc": discriminator_state.params["params"]["theta"],
+                            "theta_corr": corrected_reward_state.params["params"]["theta"],
+                            "eta": eta,
+                            "step": step,
+                            "probe_states": probe_states,
+                            "probe_next_states": probe_next_states,
+                            "probe_actions": probe_actions,
+                            "probe_reward_ppo": learned_reward.reshape(-1)[probe],
+                            "probe_reward_ppo_absorbing": jnp.broadcast_to(learned_reward_absorbing, rewards.shape).reshape(-1)[probe],
+                            "probe_reward_export": self.entropy_coef * _get_log_density_ratio((probe_states, probe_actions), corrected_reward_state),
+                        }
+
                     # Logging
                     combined_metrics = {**infos, **disc_optimization_metrics, **ppo_optimization_metrics, **reward_metrics}
                     if self.curriculum_success:
@@ -873,10 +906,10 @@ class SPIRL:
                     combined_learning_iteration_step = (multi_learning_iteration_step * self.nr_updates_per_multi_learning_iteration) + learning_iteration_step + 1
                     jax.debug.callback(callback, (combined_metrics, learning_iteration_step, combined_learning_iteration_step, parallel_seed_id))
 
-                    return (policy_state, critic_state, discriminator_state, corrected_reward_state, (expert_states, expert_actions, expert_next_states, expert_absorbing, expert_features), env_state, key), corrected_reward_state.params['params']['theta']  # the reward theta the policy uses (retraining / curriculum)
+                    return (policy_state, critic_state, discriminator_state, corrected_reward_state, (expert_states, expert_actions, expert_next_states, expert_absorbing, expert_features), env_state, key), (corrected_reward_state.params['params']['theta'], reward_history)  # the reward theta the policy uses (retraining / curriculum)
 
                 key, subkey = jax.random.split(key)
-                learning_iteration_carry, inner_thetas = jax.lax.scan(learning_iteration, (policy_state, critic_state, discriminator_state, corrected_reward_state,
+                learning_iteration_carry, (inner_thetas, inner_history) = jax.lax.scan(learning_iteration, (policy_state, critic_state, discriminator_state, corrected_reward_state,
                                                                                 (expert_states, expert_actions, expert_next_states, expert_absorbing, expert_features),
                                                                                 env_state, subkey), jnp.arange(self.nr_updates_per_multi_learning_iteration))
 
@@ -966,9 +999,18 @@ class SPIRL:
                     jax.debug.callback(save_with_check, policy_state, critic_state, discriminator_state,
                                        corrected_reward_state, eval_return_for_save, multi_learning_iteration_step)
                     jax.debug.callback(self.save_thetas, inner_thetas, multi_learning_iteration_step)
+                    if self.save_reward_history:
+                        jax.debug.callback(self.save_reward_history_block, inner_history, multi_learning_iteration_step)
 
                 return (policy_state, critic_state, discriminator_state, corrected_reward_state, (expert_states, expert_actions, expert_next_states, expert_absorbing, expert_features), env_state, key), inner_thetas
 
+
+            if self.save_reward_history and self.save_model:   # the reward before the first TRIRL iteration (after pretraining)
+                jax.debug.callback(self.save_reward_history_init, {
+                    "encoder": {name: corrected_reward_state.params["params"][name] for name in REWARD_ENCODER_LAYERS},
+                    "theta_corr": corrected_reward_state.params["params"]["theta"],
+                    "theta_disc": discriminator_state.params["params"]["theta"],
+                })
 
             _, all_thetas =  jax.lax.scan(multi_learning_and_eval_save_iteration, (policy_state, critic_state, discriminator_state, corrected_reward_state,
                                                                   (expert_states, expert_actions, expert_next_states, expert_absorbing, expert_features),
@@ -1035,6 +1077,35 @@ class SPIRL:
         thetas = np.concatenate([self.thetas_by_save_iteration[k] for k in sorted(self.thetas_by_save_iteration)], axis=0)
         os.makedirs(self.save_path, exist_ok=True)
         np.save(os.path.join(self.save_path, "theta_matrix.npy"), thetas)
+
+    def _reward_history_arrays(self, tree_, prefix=""):
+        """Flatten a (nested dict) history record to {"encoder.online_enc1.kernel": array, ...} for np.savez."""
+        out = {}
+        for k, v in tree_.items():
+            if isinstance(v, dict):
+                out.update(self._reward_history_arrays(v, f"{prefix}{k}."))
+            else:
+                out[f"{prefix}{k}"] = np.asarray(v)
+        return out
+
+    def _reward_history_meta(self):
+        return {"meta.entropy_coef": np.float32(self.entropy_coef), "meta.epsilon": np.float32(self.epsilon), "meta.beta": np.float32(self.beta),
+                "meta.env_reward_frac": np.float32(self.env_reward_frac), "meta.handle_absorbing_states": np.bool_(self.handle_absorbing_states),
+                "meta.input_indices": np.asarray(self.discriminator.input_indices, dtype=np.int32),
+                "meta.nr_updates_per_block": np.int32(self.nr_updates_per_multi_learning_iteration), "meta.batch_size": np.int32(self.batch_size)}
+
+    def save_reward_history_init(self, record):
+        """models/reward_history/init.npz: encoder and thetas before the first TRIRL iteration (the reward PPO uses in iteration 1)."""
+        d = os.path.join(self.save_path, "reward_history")
+        os.makedirs(d, exist_ok=True)
+        np.savez(os.path.join(d, "init.npz"), **self._reward_history_arrays(record), **self._reward_history_meta())
+
+    def save_reward_history_block(self, history, save_iteration):
+        """models/reward_history/block_<b>.npz: the history of the TRIRL iterations of eval/save block b (leading axis: iteration)."""
+        d = os.path.join(self.save_path, "reward_history")
+        os.makedirs(d, exist_ok=True)
+        block = int(np.asarray(save_iteration).reshape(-1)[0])
+        np.savez(os.path.join(d, f"block_{block:04d}.npz"), **self._reward_history_arrays(history), **self._reward_history_meta())
 
     def save(self, policy_state, critic_state, discriminator_state, corrected_reward_state, file_name=None):
         file_name = file_name or self.latest_model_file_name
