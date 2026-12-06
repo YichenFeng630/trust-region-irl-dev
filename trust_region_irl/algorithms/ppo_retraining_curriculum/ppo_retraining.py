@@ -86,6 +86,7 @@ class PPO_RETRAINING_CURRICULUM:
         self.const_eta = config.algorithm.const_eta
         self.handle_absorbing_states = config.algorithm.handle_absorbing_states
         self.env_reward_frac = config.algorithm.env_reward_frac
+        self.learned_reward_scale = float(config.algorithm.get("retrain_learned_reward_scale", 1.0))   # 0: zero-reward control (spirl default_config)
         self.H_terminal = jnp.sum(jnp.log(self.train_env.single_action_space.high - self.train_env.single_action_space.low))
 
         # Success-threshold curriculum, same as trirl_ppo (only when environment.curriculum_success=True)
@@ -242,10 +243,10 @@ class PPO_RETRAINING_CURRICULUM:
                     states, next_states, actions, env_rewards, values, terminations, log_probs, old_action_means, old_action_logstd, infos, dones = batch
 
                     # Learnt reward (already scaled by entropy_coef in the reward function), no reward correction
-                    learnt_rewards = self.reward_function(current_theta, states, actions, next_states, terminations, log_probs)
+                    learnt_rewards = self.learned_reward_scale * self.reward_function(current_theta, states, actions, next_states, terminations, log_probs)
                     if self.handle_absorbing_states:
                         # Reward of the absorbing state, evaluated at the next state (as in trirl_ppo)
-                        learnt_rewards_absorbing_state = self.reward_function(current_theta, next_states, actions, next_states, terminations, log_probs)
+                        learnt_rewards_absorbing_state = self.learned_reward_scale * self.reward_function(current_theta, next_states, actions, next_states, terminations, log_probs)
                     else:
                         learnt_rewards_absorbing_state = jnp.asarray(0.0)
 
@@ -601,6 +602,8 @@ class PPO_RETRAINING_CURRICULUM:
         # Which TRIRL reward this policy was retrained on, and the threshold setup (read by evaluate_model.py --retrained)
         retraining_info = {
             "reward_model": self.reward_model_path,
+            "learned_reward_scale": self.learned_reward_scale,
+            "env_reward_frac": float(self.env_reward_frac),
             "curriculum_success": bool(self.curriculum_success),
             "success_threshold": float(self.config.environment.get("success_threshold", float("nan"))),
             "success_threshold_values": self.config.environment.get("success_threshold_values", ""),

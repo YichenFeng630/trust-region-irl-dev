@@ -12,7 +12,7 @@
 #   SRC_CKPT=experiments/runs/<project>/<exp>/<run>/models/latest.model.zip ENV_NAME=balance_fr3_mjx SEED=0 RUN_NAME=ppo_rw_s0 \
 #   ENV_ARGS="--environment.ball_mass_scale=4" sbatch -t 08:00:00 scripts/slurm/retrain_job.sh
 #
-# Variables: SRC_CKPT (required), ALGO (spirl.flax_full_jit | airl_ppo.flax_full_jit: the algorithm that produced SRC_CKPT), ENV_NAME (balance_fr3_mjx), IMPL (warp), SEED (0), NR_ENVS (4096), STEPS (400e6: paper protocol), RUN_NAME,
+# NOTES: the W&B run notes (default placeholder). Variables: SRC_CKPT (required), ALGO (spirl.flax_full_jit | airl_ppo.flax_full_jit: the algorithm that produced SRC_CKPT), ENV_NAME (balance_fr3_mjx), IMPL (warp), SEED (0), NR_ENVS (4096), STEPS (400e6: paper protocol), RUN_NAME,
 # PROJECT (reward_transfer), ETA (5: starting weight of the KL trust-region penalty in retraining, decaying linearly to 0; SPIRL training starts at 30), ALGO_ARGS,
 # ENV_ARGS, WANDB_ENTITY (trirl), SRC_FETCH ("<algo> <seed>", e.g. "spirl 1": if SRC_CKPT is missing, download that PushT training run's
 # latest checkpoint from W&B WANDB_ENTITY/SRC_PROJECT (default RSS_abstract_experiment) into experiments/runs/SRC_PROJECT/pusht_<algo>/
@@ -40,11 +40,12 @@ cd "$REPO/experiments"
 python -u experiment.py --algorithm.name=$ALGO --algorithm.retraining=True --algorithm.init_eta=$ETA --algorithm.total_timesteps=$STEPS $RETRAIN_PPO_ARGS ${ALGO_ARGS} \
   --environment.name=$ENV_NAME --environment.nr_envs=$NR_ENVS --environment.seed=$SEED --environment.impl=$IMPL ${ENV_ARGS} \
   --runner.mode=test --runner.load_model="$CK/reward.model.zip" --runner.track_tb=False --runner.track_console=False --runner.track_wandb=False \
-  --runner.save_model=False --runner.wandb_entity=$WANDB_ENTITY --runner.project_name=$PROJECT --runner.exp_name=$EXP_NAME --runner.run_name=$RUN_NAME > "$LOG" 2>&1 &
+  --runner.save_model=False --runner.wandb_entity=$WANDB_ENTITY --runner.project_name=$PROJECT --runner.exp_name=$EXP_NAME --runner.run_name=$RUN_NAME --runner.notes="${NOTES:-placeholder}" > "$LOG" 2>&1 &
 PID=$!
 watch_overflow $PID "$LOG" &
 wait $PID; RC=$?; rm -rf "$CK"
-WID=$(grep -ao "wandb.ai/[^ ]*/runs/[a-z0-9]*" "$LOG" | head -1 | sed 's#.*/runs/##')
+# W&B run id from the run URL wandb prints (wandb.ai, or forge.coreweave.com/wandb since the move)
+WID=$(grep -ao "https://[^ ]*/runs/[a-z0-9]*" "$LOG" | head -1 | sed 's#.*/runs/##')
 grep -q "overflow - please increase" "$LOG" && { gpu_log_wandb "$GPU_CSV" "$WID" "$PROJECT" "$WANDB_ENTITY"; echo "run stopped: buffer overflow"; exit 3; }
 grep -q "Uncaught exception" "$LOG" && { gpu_log_wandb "$GPU_CSV" "$WID" "$PROJECT" "$WANDB_ENTITY"; echo "run failed (RL-X test mode logs exceptions instead of raising):"; grep -A20 "Uncaught exception" "$LOG" | tail -20; exit 4; }
 EVAL_RUN_DIR=$REPO/experiments/runs/$PROJECT/$EXP_NAME/${RUN_NAME}_ppo_retraining

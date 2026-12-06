@@ -11,7 +11,7 @@
 #   ALGO_ARGS="--algorithm.total_timesteps=500e6 --algorithm.reward_type=byol-embodiment-free" \
 #   ENV_ARGS="--environment.horizon=200" sbatch -t 24:00:00 scripts/slurm/train_job.sh
 #
-# Variables: ALGO (spirl.flax_full_jit), ENV_NAME (pusht_mjx), IMPL (warp), SEED (0), NR_ENVS (4096), RUN_NAME,
+# NOTES: the W&B run notes (default placeholder). Variables: ALGO (spirl.flax_full_jit), ENV_NAME (pusht_mjx), IMPL (warp), SEED (0), NR_ENVS (4096), RUN_NAME,
 # PROJECT, EXP_NAME, ALGO_ARGS, ENV_ARGS, WANDB (True), WANDB_ENTITY (trirl), SAVE (True); see scripts/slurm/common.sh.
 source "${REPO:-${SLURM_SUBMIT_DIR:-$PWD}}/scripts/slurm/common.sh"   # REPO (exported) lets jobs be submitted from anywhere
 ALGO=${ALGO:-spirl.flax_full_jit}; ENV_NAME=${ENV_NAME:-pusht_mjx}; IMPL=${IMPL:-warp}; SEED=${SEED:-0}; NR_ENVS=${NR_ENVS:-4096}
@@ -24,11 +24,12 @@ cd "$REPO/experiments"
 python -u experiment.py --algorithm.name=$ALGO ${ALGO_ARGS} \
   --environment.name=$ENV_NAME --environment.nr_envs=$NR_ENVS --environment.seed=$SEED --environment.impl=$IMPL ${ENV_ARGS} \
   --runner.mode=train --runner.track_tb=True --runner.track_console=True --runner.track_wandb=$WANDB --runner.save_model=$SAVE \
-  --runner.wandb_entity=$WANDB_ENTITY --runner.project_name=$PROJECT --runner.exp_name=$EXP_NAME --runner.run_name=$RUN_NAME > "$LOG" 2>&1 &
+  --runner.wandb_entity=$WANDB_ENTITY --runner.project_name=$PROJECT --runner.exp_name=$EXP_NAME --runner.run_name=$RUN_NAME --runner.notes="${NOTES:-placeholder}" > "$LOG" 2>&1 &
 PID=$!
 watch_overflow $PID "$LOG" &
 wait $PID; RC=$?
-WID=$(grep -ao "wandb.ai/[^ ]*/runs/[a-z0-9]*" "$LOG" | head -1 | sed 's#.*/runs/##')
+# W&B run id from the run URL wandb prints (wandb.ai, or forge.coreweave.com/wandb since the move)
+WID=$(grep -ao "https://[^ ]*/runs/[a-z0-9]*" "$LOG" | head -1 | sed 's#.*/runs/##')
 grep -q "overflow - please increase" "$LOG" && { gpu_log_wandb "$GPU_CSV" "$WID" "$PROJECT" "$WANDB_ENTITY"; echo "run stopped: buffer overflow"; exit 3; }
 # RL-X logs exceptions (e.g. GPU out of memory) instead of raising them, so the process exits 0: fail the job explicitly
 grep -q "Uncaught exception" "$LOG" && { gpu_log_wandb "$GPU_CSV" "$WID" "$PROJECT" "$WANDB_ENTITY"; echo "run failed:"; grep -m1 -B2 -A3 "RESOURCE_EXHAUSTED\|Uncaught exception" "$LOG" | head -8; exit 4; }
