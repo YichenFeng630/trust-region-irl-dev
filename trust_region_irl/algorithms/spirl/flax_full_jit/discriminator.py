@@ -5,7 +5,7 @@ from rl_x.environments.observation_space_type import ObservationSpaceType
 from collections import deque
 from trust_region_irl.algorithms.spirl.flax_full_jit.byol import BYOL
 
-def get_discriminator(config, env, reward_type='feature-based'):
+def get_discriminator(config, env, reward_type='feature-based', visual_input_indices=None):
     action_space_type = env.general_properties.action_space_type
     observation_space_type = env.general_properties.observation_space_type
 
@@ -15,6 +15,10 @@ def get_discriminator(config, env, reward_type='feature-based'):
         elif reward_type == 'byol-task-based-observation':
             # T position [0, 1, 2], T quaternion [3, 4, 5, 6]
             return BYOL(input_indices=(0, 1, 2, 3, 4, 5, 6))
+        elif reward_type == 'byol-visual':
+            # input: the features of the rendered reward window (visual/featurizers.py); the identity featurizer passes the
+            # observation and keeps the state version's input indices
+            return BYOL(input_indices=tuple(visual_input_indices or ()))
         elif reward_type == 'byol-embodiment-free':
             # the encoder (and so the reward) sees only the task part of the observation: the env lists its non-robot entries
             # (no arm joint positions/velocities), while the policy and critic keep the full observation

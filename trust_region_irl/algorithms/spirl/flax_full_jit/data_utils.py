@@ -86,3 +86,35 @@ def expert_windows(expert_actions, expert_next_states, expert_absorbing, expert_
     weight = valid / jnp.maximum(jnp.mean(valid), 1e-8)
 
     return action_windows, next_states_windows, valid, weight
+
+def agent_window_index(T, N, k):
+    """Row indices into next_states.reshape(T * N, ...) of agent_windows' next-state windows: row t * N + n, step j ->
+    next_states[min(t + j, T - 1), n]. Lets a caller gather the windows per minibatch instead of materialising them
+    ((T * N, k, D): 32 GB for 524k states x 5 steps x 3072-d image features)."""
+    clamped = jnp.minimum(jnp.arange(T)[:, None] + jnp.arange(k)[None, :], T - 1)          # (T, k)
+    return (clamped[:, None, :] * N + jnp.arange(N)[None, :, None]).reshape(T * N, k)
+
+
+def expert_window_index(expert_idx, M, k):
+    """Row indices into the expert next states of expert_windows' next-state windows (same clamping)."""
+    return jnp.minimum(expert_idx[:, None] + jnp.arange(k)[None, :], M - 1)
+
+
+def byol_windows(gather, actions, next_states, dones, expert_actions, expert_next_states, expert_absorbing, expert_idx, k):
+    """The BYOL k-step windows of an update: (agent action windows, agent next-state window getter, agent weights, expert action
+    windows, expert next-state window getter, expert weights). A getter maps minibatch indices to (b, k, ...) next states.
+    gather=False: the windows are materialised (agent_windows / expert_windows, the state version). gather=True: next-state
+    windows are gathered per minibatch from next_states and expert_next_states (visual features: materialised they would take
+    T * N * k * D floats); the values are the same."""
+    if not gather:
+        aw, nw, _, w = agent_windows(actions, next_states, dones, k)
+        eaw, enw, _, ew = expert_windows(expert_actions, expert_next_states, expert_absorbing, expert_idx, k)
+        return aw, (lambda mb: nw[mb]), w, eaw, (lambda mb: enw[mb]), ew
+    T, N = dones.shape
+    M = expert_absorbing.shape[0]
+    aw, _, _, w = agent_windows(actions, jnp.zeros((T, N, 1), jnp.float32), dones, k)
+    eaw, _, _, ew = expert_windows(expert_actions, jnp.zeros((M, 1), jnp.float32), expert_absorbing, expert_idx, k)
+    flat_next, agent_idx = next_states.reshape((T * N,) + next_states.shape[2:]), agent_window_index(T, N, k)
+    expert_idx_w = expert_window_index(expert_idx, M, k)
+    f32 = lambda x: x.astype(jnp.float32)   # tables may be stored in bfloat16; the losses run in float32
+    return aw, (lambda mb: f32(flat_next[agent_idx[mb]])), w, eaw, (lambda mb: f32(expert_next_states[expert_idx_w[mb]])), ew

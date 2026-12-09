@@ -37,7 +37,12 @@ class Batch:
         self.returns = returns
 
 class PPO_RETRAINING_CURRICULUM:
-    def __init__(self, config, train_env, eval_env, run_path, writer, reward_function=None):
+    def __init__(self, config, train_env, eval_env, run_path, writer, reward_function=None, reward_inputs=None, unbatched_seed=False):
+        """reward_inputs: optional (states, next_states, dones) -> (what the reward function reads of the rollout's states and
+        next states, info dict to log), e.g. SPIRL's visual feature table; None: the observations. unbatched_seed: jit the
+        training function without the one-seed vmap (needed when reward_inputs renders with Warp)."""
+        self.reward_inputs = reward_inputs
+        self.unbatched_seed = unbatched_seed
         self.config = config
         self.train_env = train_env
         self.eval_env = eval_env
@@ -242,10 +247,14 @@ class PPO_RETRAINING_CURRICULUM:
                     states, next_states, actions, env_rewards, values, terminations, log_probs, old_action_means, old_action_logstd, infos, dones = batch
 
                     # Learnt reward (already scaled by entropy_coef in the reward function), no reward correction
-                    learnt_rewards = self.reward_function(current_theta, states, actions, next_states, terminations, log_probs)
+                    if self.reward_inputs is None:
+                        reward_states, reward_next_states, reward_input_info = states, next_states, {}
+                    else:   # e.g. visual SPIRL: features of the rendered window, every state once per rollout
+                        reward_states, reward_next_states, reward_input_info = self.reward_inputs(states, next_states, dones)
+                    learnt_rewards = self.reward_function(current_theta, reward_states, actions, reward_next_states, terminations, log_probs)
                     if self.handle_absorbing_states:
                         # Reward of the absorbing state, evaluated at the next state (as in trirl_ppo)
-                        learnt_rewards_absorbing_state = self.reward_function(current_theta, next_states, actions, next_states, terminations, log_probs)
+                        learnt_rewards_absorbing_state = self.reward_function(current_theta, reward_next_states, actions, reward_next_states, terminations, log_probs)
                     else:
                         learnt_rewards_absorbing_state = jnp.asarray(0.0)
 
@@ -439,7 +448,7 @@ class PPO_RETRAINING_CURRICULUM:
                     optimization_metrics["reward/learnt_std"] = jnp.std(learnt_rewards)
 
                     # Logging
-                    combined_metrics = {**infos, **optimization_metrics}
+                    combined_metrics = {**infos, **optimization_metrics, **reward_input_info}
                     if self.curriculum_success:
                         combined_metrics["env/success_threshold"] = env_state.success_threshold
                     combined_metrics = tree.map_structure(lambda x: jnp.mean(x), combined_metrics)
@@ -552,7 +561,10 @@ class PPO_RETRAINING_CURRICULUM:
 
         self.key, subkey = jax.random.split(self.key)
         seed_keys = jax.random.split(subkey, self.nr_parallel_seeds)
-        train_function = jax.jit(jax.vmap(jitable_train_function))
+        if self.unbatched_seed:   # one seed, no vmap (Warp rendering inside lax.map inside vmap fails)
+            train_function = jax.jit(lambda keys, ids: jitable_train_function(keys[0], ids[0]))
+        else:
+            train_function = jax.jit(jax.vmap(jitable_train_function))
         self.last_time = [time.time() for _ in range(self.nr_parallel_seeds)]
         self.start_time = deepcopy(self.last_time)
         jax.block_until_ready(train_function(seed_keys, jnp.arange(self.nr_parallel_seeds)))

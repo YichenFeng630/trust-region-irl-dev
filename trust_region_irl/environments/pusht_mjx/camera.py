@@ -205,17 +205,19 @@ def build_camera_model(xml_path, distance, height, azimuth_deg, intrinsics, full
 
 
 def qpos_from_observation(obs, goal_pos, goal_quat, arm_qadr, nq):
-    """FR3 PushT: the qpos that renders an observation exactly. obs[0:3], obs[3:7] are the block's position and quaternion
-    relative to the goal and obs[10:17] the arm joints; the block's free joint sits at its body origin, so its qpos is the body
-    pose. Works on (24,) or batched (..., 24) observations. Diverged states (obs clipped at OBS_CLIP) are not exact."""
+    """PushT (FR3 or ViperX): the qpos that renders an observation exactly. obs[0:3], obs[3:7] are the block's position and
+    quaternion relative to the goal and obs[10:10 + n] the n arm joints (FR3 7, ViperX 5); the block's free joint is qpos[0:7]
+    and sits at its body origin, so its qpos is the body pose. Other joints (none on the FR3) are left at 0. Works on single or
+    batched (..., obs_dim) observations. Diverged states (obs clipped at OBS_CLIP) are not exact."""
     obs = np.asarray(obs, float)
+    arm_qadr = np.asarray(arm_qadr)
     qpos = np.zeros(obs.shape[:-1] + (nq,))
     qpos[..., 0:3] = np.asarray(goal_pos) + obs[..., 0:3]
-    w0, x0, y0, z0 = goal_quat
+    w0, x0, y0, z0 = np.asarray(goal_quat, float)
     w1, x1, y1, z1 = np.moveaxis(obs[..., 3:7], -1, 0)
     qpos[..., 3:7] = np.stack([w0 * w1 - x0 * x1 - y0 * y1 - z0 * z1, w0 * x1 + x0 * w1 + y0 * z1 - z0 * y1,
                                w0 * y1 - x0 * z1 + y0 * w1 + z0 * x1, w0 * z1 + x0 * y1 - y0 * x1 + z0 * w1], axis=-1)
-    qpos[..., np.asarray(arm_qadr)] = obs[..., 10:17]
+    qpos[..., arm_qadr] = obs[..., 10:10 + len(arm_qadr)]
     return qpos
 
 

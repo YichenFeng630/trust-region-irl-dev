@@ -24,7 +24,9 @@ from trust_region_irl.algorithms.spirl.flax_full_jit.general_properties import G
 from trust_region_irl.algorithms.spirl.flax_full_jit.policy import get_policy
 from trust_region_irl.algorithms.spirl.flax_full_jit.critic import get_critic
 from trust_region_irl.algorithms.spirl.flax_full_jit.discriminator import get_discriminator
-from trust_region_irl.algorithms.spirl.flax_full_jit.data_utils import prepare_expert_data, expert_data_spec, agent_windows, expert_windows
+from trust_region_irl.algorithms.spirl.flax_full_jit.data_utils import prepare_expert_data, expert_data_spec, agent_windows, expert_windows, \
+    byol_windows as byol_windows_fn
+from trust_region_irl.visual import feature_table
 
 rlx_logger = logging.getLogger("rl_x")
 
@@ -157,7 +159,21 @@ class SPIRL:
 
         self.policy, self.get_processed_action = get_policy(self.config, self.train_env)
         self.critic = get_critic(self.config, self.train_env)
-        self.discriminator = get_discriminator(config, self.train_env, reward_type=self.reward_type)
+        # Visual reward (reward_type byol-visual): the discriminator, its gradient penalty and the BYOL windows read features of
+        # the rendered reward window (a frozen backbone, trust_region_irl/visual/featurizers.py) instead of observations; the
+        # policy and critic keep the observations. Every rollout state is rendered and featurized once per iteration
+        # (visual/feature_table.py), the expert data once at the start.
+        self.visual = self.reward_type == "byol-visual"
+        if self.visual:
+            from trust_region_irl.visual import featurizers
+            self.featurizer = featurizers.make(config.algorithm, self.train_env)
+            self.visual_capacity = int(config.algorithm.visual_next_capacity)
+            if self.batch_size % self.featurizer.chunk or self.visual_capacity % self.featurizer.chunk:
+                raise ValueError("nr_envs * nr_steps and visual_next_capacity must be multiples of visual_chunk")
+            rlx_logger.info(f"Visual reward: backbone {self.featurizer.name} ({self.featurizer.dim}-d features), chunk {self.featurizer.chunk}, "
+                            f"next-state buffer {self.visual_capacity}")
+        self.discriminator = get_discriminator(config, self.train_env, reward_type=self.reward_type,
+                                               visual_input_indices=self.featurizer.input_indices if self.visual else None)
 
         def linear_schedule(count):
             fraction = 1.0 - (count // (self.nr_minibatches * self.nr_epochs)) / self.nr_updates
@@ -194,7 +210,11 @@ class SPIRL:
         )
 
         # Create online network params and copy them to target network
-        discriminator_params = self.discriminator.init(discriminator_key, env_state.next_observation, action, env_state.actual_next_observation)
+        if self.visual:   # the discriminator's input is a feature vector (parameter shapes depend only on its width)
+            disc_dummy = jnp.zeros((1, self.featurizer.dim), jnp.float32)
+            discriminator_params = self.discriminator.init(discriminator_key, disc_dummy, action, disc_dummy)
+        else:
+            discriminator_params = self.discriminator.init(discriminator_key, env_state.next_observation, action, env_state.actual_next_observation)
         discriminator_params = unfreeze(discriminator_params)
         for layer in ["enc1", "enc_norm", "enc2", "enc3", "proj1", "proj_norm", "proj2"]:
             discriminator_params["params"][f"target_{layer}"] = discriminator_params["params"][f"online_{layer}"]
@@ -252,6 +272,21 @@ class SPIRL:
             expert_actions = demonstrations["actions"]
             expert_absorbing = demonstrations["absorbing"].flatten()
             expert_features = self.train_env.feature_from_transition(expert_states, expert_actions)
+            if self.visual:   # from here on the discriminator side of the expert data is features
+                expert_states = feature_table.featurize_all(self.featurizer.fn, self.featurizer.chunk, expert_states)
+                expert_next_states = feature_table.featurize_all(self.featurizer.fn, self.featurizer.chunk, expert_next_states)
+
+            def disc_inputs(states, next_states, dones):
+                """What the discriminator reads of a rollout: the observations, or (visual) the feature table."""
+                if not self.visual:
+                    return states, next_states, {}
+                f, f_next, info = feature_table.build(self.featurizer.fn, self.featurizer.chunk, states, next_states, dones, self.visual_capacity)
+                return f, f_next, {"visual/next_states_rendered": info["n_next_rendered"], "visual/next_buffer_overflow": info["overflow"]}
+
+            def byol_windows(actions, next_states, dones, expert_idx):
+                """BYOL windows (data_utils.byol_windows); visual: next-state windows gathered per minibatch from the tables."""
+                return byol_windows_fn(self.visual, actions, next_states, dones, expert_actions, expert_next_states, expert_absorbing,
+                                       expert_idx, self.prediction_steps)
 
             # Set up carry objects
             policy_state = self.policy_state
@@ -316,16 +351,21 @@ class SPIRL:
                 pretrain_state, env_state, key = pretrain_iteration_carry
 
                 (env_state, key), (states, next_states, actions, dones) = jax.lax.scan(pretrain_rollout, (env_state, key), None, self.nr_steps)
-                batch_states = states.reshape((-1,) + self.os_shape)
-                batch_next_states = next_states.reshape((-1,) + self.os_shape)
+                states, next_states, visual_info = disc_inputs(states, next_states, dones)   # pretraining trains the discriminator side only
+                batch_states = states.reshape((-1,) + states.shape[2:])
                 # batch_actions = actions.reshape((-1,) + self.as_shape)
-                batch_action_windows, batch_next_states_windows, batch_valid, batch_weights = agent_windows(actions, next_states, dones, self.prediction_steps)
 
                 # Expert batch sampled with replacement, as in the discriminator update
                 key, expert_key, permutation_key = jax.random.split(key, 3)
                 expert_idx = jax.random.randint(expert_key, (self.batch_size,), 0, expert_states.shape[0])
-                batch_expert_states = expert_states[expert_idx]
-                batch_expert_actions_windows, batch_expert_next_states_windows, batch_expert_valid, batch_expert_weights = expert_windows(expert_actions, expert_next_states, expert_absorbing, expert_idx, self.prediction_steps)
+                # the expert batch's discriminator inputs per minibatch: visual features would take batch_size * D floats here
+                if self.visual:
+                    expert_state_rows = lambda mb: expert_states[expert_idx[mb]].astype(jnp.float32)
+                else:
+                    batch_expert_states = expert_states[expert_idx]
+                    expert_state_rows = lambda mb: batch_expert_states[mb]
+                batch_action_windows, agent_next_windows, batch_weights, batch_expert_actions_windows, expert_next_windows, batch_expert_weights = \
+                    byol_windows(actions, next_states, dones, expert_idx)
                 # batch_expert_actions = expert_actions[expert_idx]
                 # batch_expert_next_states = expert_next_states[expert_idx]
 
@@ -337,13 +377,13 @@ class SPIRL:
                 def pretrain_minibatch_update(pretrain_state, minibatch_indices):
                     (pretrain_loss, (metrics)), (pretrain_gradients) = grad_pretrain_loss_fn(
                         pretrain_state.params,
-                        batch_states[minibatch_indices],
+                        (batch_states[minibatch_indices].astype(jnp.float32) if self.visual else batch_states[minibatch_indices]),
                         batch_action_windows[minibatch_indices],
-                        batch_next_states_windows[minibatch_indices],
+                        agent_next_windows(minibatch_indices),
                         batch_weights[minibatch_indices],
-                        batch_expert_states[minibatch_indices],
+                        expert_state_rows(minibatch_indices),
                         batch_expert_actions_windows[minibatch_indices],
-                        batch_expert_next_states_windows[minibatch_indices],
+                        expert_next_windows(minibatch_indices),
                         batch_expert_weights[minibatch_indices],
                     )
                     pretrain_state = pretrain_state.apply_gradients(grads=pretrain_gradients)
@@ -352,6 +392,7 @@ class SPIRL:
 
                 pretrain_state, (pretrain_metrics) = jax.lax.scan(pretrain_minibatch_update, pretrain_state, batch_indices)
                 pretrain_metrics = tree.map_structure(lambda x: jnp.mean(x), pretrain_metrics)
+                pretrain_metrics.update(visual_info)
 
                 def callback(carry):
                     metrics, pretrain_iteration_step, parallel_seed_id = carry
@@ -427,6 +468,8 @@ class SPIRL:
                     single_rollout_carry, batch = jax.lax.scan(single_rollout, (policy_state, critic_state, env_state, key), None, self.nr_steps)
                     policy_state, critic_state, env_state, key = single_rollout_carry
                     states, next_states, actions, rewards, values, terminations, log_probs, old_action_means, old_action_logstd, infos, dones = batch
+                    # the discriminator's view of the rollout (observations, or the visual feature table); PPO keeps states, next_states
+                    disc_states, disc_next_states, visual_info = disc_inputs(states, next_states, dones)
 
                     """ Discriminator Update """
 
@@ -497,7 +540,7 @@ class SPIRL:
                             metrics[f"loss/byol_step_{i + 1}"] = 0.5 * (step_loss[i] + expert_step_loss[i])
                         return total_loss, (metrics)
 
-                    batch_states = states.reshape((-1,) + self.os_shape)
+                    batch_states = disc_states.reshape((-1,) + disc_states.shape[2:])
                     batch_actions = actions.reshape((-1,) + self.as_shape)
 
                     # Expert batch: sample batch_size transitions WITH REPLACEMENT so the
@@ -508,7 +551,12 @@ class SPIRL:
                     # ~one repeated sample whenever nr_envs*nr_steps > len(expert_data).)
                     key, shuffle_key = jax.random.split(key)
                     expert_idx = jax.random.randint(shuffle_key, (self.batch_size,), 0, expert_states.shape[0])
-                    batch_expert_states = expert_states[expert_idx]
+                    # the expert batch's discriminator inputs per minibatch: visual features would take batch_size * D floats here
+                    if self.visual:
+                        expert_state_rows = lambda mb: expert_states[expert_idx[mb]].astype(jnp.float32)
+                    else:
+                        batch_expert_states = expert_states[expert_idx]
+                        expert_state_rows = lambda mb: batch_expert_states[mb]
                     batch_expert_actions = expert_actions[expert_idx]
                     expert_labels = jnp.ones((self.batch_size, 1), dtype=jnp.float32)
                     rollout_labels = jnp.zeros((self.batch_size, 1), dtype=jnp.float32)
@@ -517,8 +565,8 @@ class SPIRL:
                     batch_expert_absorbing = expert_absorbing[expert_idx]
 
                     # k-step windows for the BYOL loss: actions a_t..a_{t+k-1}, next states s_{t+1}..s_{t+k} (same order as batch_states)
-                    batch_action_windows, batch_next_states_windows, batch_valid, batch_weights = agent_windows(actions, next_states, dones, self.prediction_steps)
-                    batch_expert_actions_windows, batch_expert_next_states_windows, batch_expert_valid, batch_expert_weights = expert_windows(expert_actions, expert_next_states, expert_absorbing, expert_idx, self.prediction_steps)
+                    batch_action_windows, agent_next_windows, batch_weights, batch_expert_actions_windows, expert_next_windows, batch_expert_weights = \
+                        byol_windows(actions, disc_next_states, dones, expert_idx)
 
                     combined_learning_iteration_step = (multi_learning_iteration_step * self.nr_updates_per_multi_learning_iteration) + learning_iteration_step + 1
                     global_step = combined_learning_iteration_step * self.nr_steps * self.nr_envs
@@ -554,18 +602,18 @@ class SPIRL:
                         # TRIRL UPDATE
                         (trirl_loss, (metrics)), (discriminator_gradients) = grad_trirl_loss_fn(
                             discriminator_state.params,
-                            batch_states[minibatch_indices_disc],
+                            (batch_states[minibatch_indices_disc].astype(jnp.float32) if self.visual else batch_states[minibatch_indices_disc]),
                             batch_actions[minibatch_indices_disc],
-                            batch_expert_states[minibatch_indices_disc],
+                            expert_state_rows(minibatch_indices_disc),
                             batch_expert_actions[minibatch_indices_disc],
                             rollout_labels[minibatch_indices_disc],
                             expert_labels[minibatch_indices_disc],
                             batch_action_windows[minibatch_indices_disc],
-                            batch_next_states_windows[minibatch_indices_disc],
+                            agent_next_windows(minibatch_indices_disc),
                             batch_weights[minibatch_indices_disc],
                             batch_absorbing[minibatch_indices_disc],
                             batch_expert_actions_windows[minibatch_indices_disc],
-                            batch_expert_next_states_windows[minibatch_indices_disc],
+                            expert_next_windows(minibatch_indices_disc),
                             batch_expert_weights[minibatch_indices_disc],
                             batch_expert_absorbing[minibatch_indices_disc],
                             encoder_switch,
@@ -614,14 +662,25 @@ class SPIRL:
                         return logits
 
                     _get_log_density_ratio = jax.vmap(_get_log_density_ratio, in_axes=(0, None), out_axes=0)
+                    if self.visual:   # over the feature table in chunks: the whole table at once makes copies of it (precision casts)
+                        _ratio_rows = _get_log_density_ratio
+
+                        def _get_log_density_ratio(inputs, discriminator_state, chunk=32768):
+                            x, a = inputs
+                            n = x.shape[0]
+                            if n % chunk:
+                                return _ratio_rows(inputs, discriminator_state)
+                            out = jax.lax.map(lambda xa: _ratio_rows(xa, discriminator_state),
+                                              (x.reshape((n // chunk, chunk) + x.shape[1:]), a.reshape((n // chunk, chunk) + a.shape[1:])))
+                            return out.reshape((n,) + out.shape[2:])
 
 
-                    _inputs = (states.reshape((-1,) + self.os_shape), actions.reshape((-1,) + self.as_shape))
+                    _inputs = (disc_states.reshape((-1,) + disc_states.shape[2:]), actions.reshape((-1,) + self.as_shape))
                     corr_reward = self.entropy_coef * ((1 - self.epsilon) * _get_log_density_ratio(_inputs, corrected_reward_state).reshape(rewards.shape) \
                         + self.epsilon * self.beta * _get_log_density_ratio(_inputs, discriminator_state).reshape(rewards.shape))
 
                     if self.handle_absorbing_states:
-                        _inputs_absorbing = (next_states.reshape((-1,) + self.os_shape), actions.reshape((-1,) + self.as_shape))
+                        _inputs_absorbing = (disc_next_states.reshape((-1,) + disc_next_states.shape[2:]), actions.reshape((-1,) + self.as_shape))
                         corr_reward_absorbing_state = self.entropy_coef * ((1 - self.epsilon) * _get_log_density_ratio(_inputs_absorbing, corrected_reward_state).reshape(rewards.shape) \
                             + self.epsilon * self.beta * _get_log_density_ratio(_inputs_absorbing, discriminator_state).reshape(rewards.shape))
                     else:
@@ -636,10 +695,16 @@ class SPIRL:
                     def _ppo_reward(inputs):
                         return self.entropy_coef * ((1 - self.epsilon) * _get_log_density_ratio(inputs, corrected_reward_state)
                                                     + self.epsilon * self.beta * _get_log_density_ratio(inputs, discriminator_state))
-                    reward_expert = _ppo_reward((batch_expert_states, batch_expert_actions))
+                    if self.visual:   # the reward does not read the action: per expert row once, then the sampled rows
+                        reward_expert = _ppo_reward((expert_states, expert_actions))[expert_idx]
+                    else:
+                        reward_expert = _ppo_reward((batch_expert_states, batch_expert_actions))
                     agent_end = terminations.astype(jnp.float32)
                     expert_end = (batch_expert_absorbing > 0.5).astype(jnp.float32)
-                    reward_expert_end = _ppo_reward((expert_next_states[expert_idx], batch_expert_actions))
+                    if self.visual:
+                        reward_expert_end = _ppo_reward((expert_next_states, expert_actions))[expert_idx]
+                    else:
+                        reward_expert_end = _ppo_reward((expert_next_states[expert_idx], batch_expert_actions))
                     reward_metrics = {
                         "reward/agent_mean": jnp.mean(corr_reward),
                         "reward/expert_mean": jnp.mean(reward_expert),
@@ -848,7 +913,7 @@ class SPIRL:
                     corrected_reward_state = discriminator_state.replace(params=new_params)
 
                     # Logging
-                    combined_metrics = {**infos, **disc_optimization_metrics, **ppo_optimization_metrics, **reward_metrics}
+                    combined_metrics = {**infos, **disc_optimization_metrics, **ppo_optimization_metrics, **reward_metrics, **visual_info}
                     if self.curriculum_success:
                         combined_metrics["env/success_threshold"] = env_state.success_threshold
 
@@ -979,7 +1044,10 @@ class SPIRL:
 
         self.key, subkey = jax.random.split(self.key)
         seed_keys = jax.random.split(subkey, self.nr_parallel_seeds)
-        train_function = jax.jit(jax.vmap(jitable_train_function))
+        if self.visual and self.featurizer.renders:   # nr_parallel_seeds is 1 (checked above); restore the seed axis on the outputs
+            train_function = jax.jit(lambda keys, ids: jax.tree_util.tree_map(lambda x: x[None], jitable_train_function(keys[0], ids[0])))
+        else:
+            train_function = jax.jit(jax.vmap(jitable_train_function))
         self.last_time = [time.time() for _ in range(self.nr_parallel_seeds)]
         self.start_time = deepcopy(self.last_time)
         all_thetas = jax.block_until_ready(train_function(seed_keys, jnp.arange(self.nr_parallel_seeds)))
@@ -1048,6 +1116,9 @@ class SPIRL:
         self.latest_model_checkpointer.save(f"{self.save_path}/tmp", checkpoint, save_args=save_args)
         with open(f"{self.save_path}/tmp/config_algorithm.json", "w") as f:
             json.dump(self.config.algorithm.to_dict(), f)
+        if self.visual:   # the frozen backbone and camera travel with the reward (featurizers.write_package)
+            from trust_region_irl.visual import featurizers
+            featurizers.write_package(f"{self.save_path}/tmp", self.config.algorithm, self.train_env, self.featurizer)
         shutil.make_archive(f"{self.save_path}/{file_name}", "zip", f"{self.save_path}/tmp")
         shutil.rmtree(f"{self.save_path}/tmp")
 
@@ -1068,7 +1139,14 @@ class SPIRL:
         for key, value in loaded_algorithm_config.items():
             if f"algorithm.{key}" not in explicitly_set_algorithm_params and key in config.algorithm:
                 config.algorithm[key] = value
+        visual_meta = None
+        if config.algorithm.get("reward_type", "") == "byol-visual":   # the backbone files from the checkpoint's own package
+            from trust_region_irl.visual import featurizers
+            visual_meta = featurizers.read_package(checkpoint_dir, os.path.join(run_path, "visual_package"), config.algorithm,
+                                                   explicitly_set_algorithm_params)
         model = SPIRL(config, train_env, eval_env, run_path, writer)
+        if visual_meta is not None:
+            featurizers.check_package(visual_meta, train_env, model.featurizer)
 
         # Retraining (PPO from scratch on the frozen reward) needs only the reward: restore just the encoder (discriminator)
         # and the corrected reward, so the reward also loads into an env whose observation size differs from the training
@@ -1126,6 +1204,10 @@ class SPIRL:
             reward = discriminator.apply(params, state, action, method=discriminator._reward)
             return entropy_coef * reward
 
+        if self.visual:   # one leading-axis row (one rollout step) at a time: the whole feature table at once makes copies of it
+            def mapped(theta, state, action, next_state, absorbing, log_prob=None):
+                return jax.lax.map(lambda xs: reward_function(theta, *xs, log_prob), (state, action, next_state, absorbing))
+            return mapped
         reward_function = jax.vmap(reward_function, in_axes=(None, 0, 0, 0, 0, None), out_axes=0)
         return reward_function
 
@@ -1173,7 +1255,14 @@ class SPIRL:
             )
 
         # Retraining is always the KL trust-region PPO on the checkpoint's fixed corrected reward (no curriculum)
-        model = PPO_RETRAINING_CURRICULUM(self.config, self.train_env, self.eval_env, run_path, writer, self.make_reward_function_fc())
+        # visual: the frozen reward reads the same features as in IRL training (same featurizer, per rollout feature table)
+        reward_inputs = None
+        if self.visual:
+            def reward_inputs(states, next_states, dones):
+                f, f_next, info = feature_table.build(self.featurizer.fn, self.featurizer.chunk, states, next_states, dones, self.visual_capacity)
+                return f, f_next, {"visual/next_states_rendered": info["n_next_rendered"], "visual/next_buffer_overflow": info["overflow"]}
+        model = PPO_RETRAINING_CURRICULUM(self.config, self.train_env, self.eval_env, run_path, writer, self.make_reward_function_fc(),
+                                          reward_inputs=reward_inputs, unbatched_seed=self.visual and self.featurizer.renders)
 
         try:
             model.train()

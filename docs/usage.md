@@ -77,7 +77,7 @@ The paper runs use no curriculum (`curriculum_success=False`, the default).
 `--environment.camera=True` adds a fixed camera to PushT for rewards that read images. It only adds rendering: the
 physics is bit-identical to the state-only model, and with `camera=False` (the default) the model is loaded from the XML as
 before (`tests/test_pusht_camera.py`). The policy and critic still read the state. No algorithm reads images yet; this
-provides the camera, the reward window and a batch renderer.
+provides the camera, the reward window and a batch renderer; SPIRL's visual reward is described below.
 
 The camera is a ZED X on a tripod at the table edge opposite the FR3 base, looking down at the goal at 40°. It is
 defined relative to the goal, so the ViperX scene can use the same view. The model gets two cameras with the same pose:
@@ -146,6 +146,41 @@ images = BatchRenderer(env, nworld=1024).render_qpos(qpos)["zedx_window"]    # (
   rather than keeping the images (`scripts/visual/throughput.py`).
 - With `mujoco_warp`'s `create_render_context`, pass `render_rgb` and `render_depth` as per-camera lists: a bare `False`
   fails.
+
+**Rendering inside jitted code.** `batch_render.JitRenderer(env, nworld=1024)` renders the reward window from observations
+inside `jit` / `lax.scan` (the training function): observation -> qpos (exact) -> kinematics -> BVH refit -> render -> uint8.
+Its `images(obs)` takes exactly `nworld` observations. The pixels equal `BatchRenderer.render_qpos` (full forward, outside
+jit) exactly. Only the kinematics runs per frame: the cameras and lights hang on the world body, so their poses come once
+from a full forward. Under an outer `vmap` the renderer alone works, but inside `lax.map` inside `vmap` Warp's batching
+fails, so visual SPIRL jits its training function without the one-seed vmap (`scripts/visual/render_in_jit.py`).
+
+### Visual reward for SPIRL (`reward_type=byol-visual`)
+
+The discriminator, its gradient penalty and the BYOL windows read features of the rendered reward window from a frozen
+backbone; the policy and critic keep reading the state. After every rollout each state is rendered and passed through the
+backbone once (`trust_region_irl/visual/feature_table.py`); the 10,240 discriminator steps of the iteration then index that
+table. The next state of step t is the state of step t + 1 except at episode ends and at the last step; only those are
+rendered again, in blocks of `visual_next_capacity` (as many blocks as needed: exact; memory two tables and one block).
+The expert data is featurized once at the start. The gradient penalty interpolates in feature space. BYOL's k-step
+next-state windows are gathered per minibatch, not materialised.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `visual_backbone` | identity | `identity`: the observation itself, no rendering (the plumbing check: same numbers as `byol-embodiment-free`); `pool`: 8 x 8 average of the window (test); `dinov2_cls`, `dinov2_pool` (2 x 4 regions, 3072-d), `dinov2_pca`; `ae_cnn` |
+| `visual_backbone_path` | "" | DINOv2: the converted weights for the window size (`scripts/visual/dinov2_convert.py`); `ae_cnn`: `ae_cnn.msgpack` from `scripts/visual/backbone_screen.py` |
+| `visual_pca_path` | "" | `dinov2_pca`: mean and components (`backbone_screen.py`) |
+| `visual_chunk` | 1024 | observations rendered and featurized per call (the renderer's worlds) |
+| `visual_next_capacity` | 20480 | next states at episode ends featurized per block (more needed: more blocks) |
+| `visual_matmul_precision` | tensorfloat32 | the backbone's matmul precision (RL-X sets bfloat16 for the whole run) |
+| `visual_feature_dtype` | float32 | storage of the feature tables; `bfloat16` halves them (3072-d features at 4096 x 128 states: 6.4 GB per table in float32); minibatches go back to float32 |
+
+The env needs `--environment.camera=True` and the window size of the backbone (`--environment.window_res=224,112`).
+A checkpoint carries its backbone: `models/*.model.zip` holds `visual/` with copies of the backbone files and
+`visual.json` (backbone, feature width, camera pose and window, sha256). Reloading it (e.g. for frozen retraining) uses
+those copies and stops if the env's camera or window differs. Frozen retraining reads the same features as training.
+
+DINOv2 runs in JAX (`trust_region_irl/visual/dinov2.py`): the forward pass of the official ViT-S/14, checked against the
+official PyTorch model on the CPU (CLS and patch tokens within 1e-4 at float32; `dinov2_convert.py`).
 
 ### Pizza spreading (`pizza_dr_mjx`)
 

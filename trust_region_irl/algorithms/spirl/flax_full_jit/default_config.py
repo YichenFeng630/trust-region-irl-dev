@@ -53,7 +53,17 @@ def get_config(algorithm_name):
     config.spr_learning_mode = "decaying"   # paper protocol (SPIRL default): the SPR networks' step scale falls linearly from 1 to 0 over training | "standard" | "freeze"
 
     config.handle_absorbing_states = True
-    config.reward_type = 'byol-embodiment-free'   # the reward never sees the arm joints (the policy and critic do)
+    config.reward_type = 'byol-embodiment-free'   # the reward never sees the arm joints (the policy and critic do); byol-visual: the reward reads the camera image (below)
+
+    # Visual reward (reward_type byol-visual, PushT with --environment.camera=True): the discriminator reads features of the
+    # rendered reward window from a frozen backbone (trust_region_irl/visual/featurizers.py); policy and critic read the state
+    config.visual_backbone = "identity"    # identity (the observation, no rendering: plumbing check) | pool (8x8 average, test) | dinov2_cls | dinov2_pool | dinov2_pca | ae_cnn
+    config.visual_backbone_path = ""       # dinov2_*: the converted weights for the window (scripts/visual/dinov2_convert.py); ae_cnn: backbone_screen.py ae_cnn.msgpack
+    config.visual_pca_path = ""            # dinov2_pca: mean and components (scripts/visual/backbone_screen.py, backbones_<W>x<H>/dino_pca.npz)
+    config.visual_chunk = 1024             # observations rendered and featurized per call (the renderer's worlds)
+    config.visual_next_capacity = 20480    # next states at episode ends featurized per block; more needed: more blocks (exact, slower)
+    config.visual_matmul_precision = "tensorfloat32"   # the backbone's matmuls (RL-X sets bfloat16 globally); as in the backbone screen
+    config.visual_feature_dtype = "float32"   # storage of the feature tables; bfloat16 halves them (needed for 3072-d features on 24 GB)
     config.retraining = False
 
     return config

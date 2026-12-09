@@ -14,7 +14,7 @@ run is resumed): summary final_eval/<checkpoint>/<metric> (balance also final_ev
 of the episodes, the plots and the videos.
 
     python final_eval.py --run-dir experiments/runs/<project>/<exp>/<run> --env-name pusht_mjx [--env-args="--environment.friction=0.05"]  (with "=": the value starts with --)
-        [--checkpoints best,latest] [--wandb-run-id ID --wandb-project P --wandb-entity E]
+        [--checkpoints best,latest] [--wandb-run-id ID --wandb-project P --wandb-entity E] [--no-captions]  (PushT videos without captions)
 """
 import argparse
 from importlib import import_module
@@ -35,11 +35,17 @@ def main():
     p.add_argument("--wandb-run-id", default="")
     p.add_argument("--wandb-project", default="")
     p.add_argument("--wandb-entity", default="trirl")
+    p.add_argument("--no-captions", action="store_true", help="PushT: videos without the error/status caption (clean RGB)")
     args = p.parse_args()
     evaluate = import_module(EVALUATORS[args.env_name]).evaluate
     if args.env_name == "pusht_viperx":
         from functools import partial
         evaluate = partial(evaluate, env_name="pusht_viperx")
+    if args.no_captions:
+        if EVALUATORS[args.env_name] != "eval_pusht":
+            p.error("--no-captions is only for PushT")
+        from functools import partial
+        evaluate = partial(evaluate, captions=False)
 
     run = None
     if args.wandb_run_id:
