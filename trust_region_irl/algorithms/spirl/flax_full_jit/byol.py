@@ -5,6 +5,9 @@ from flax.linen.initializers import constant, orthogonal
 class BYOL(nn.Module):
     # Input indices to select what observations to feed into the networks
     input_indices: tuple = ()
+    # >= 0: a wxyz quaternion starts at this position of the selected input; it is given the sign with w >= 0 (q and -q are the
+    # same rotation; without this the encoder sees two encodings of every pose). -1: the input is used as it is (paper runs)
+    quat_index: int = -1
 
     def setup(self):
         # Online Encoder Layers
@@ -43,10 +46,13 @@ class BYOL(nn.Module):
         If empty, the 24D observation will be fed to the networks
         If not empty, the chosen indices will be fed to the networks
         """
-        if len(self.input_indices) == 0:
-            return x
-        else:
-            return x[..., jnp.array(self.input_indices)]
+        if len(self.input_indices) != 0:
+            x = x[..., jnp.array(self.input_indices)]
+        if self.quat_index >= 0:
+            q = x[..., self.quat_index:self.quat_index + 4]
+            q = jnp.where(q[..., :1] < 0.0, -q, q)
+            x = jnp.concatenate([x[..., :self.quat_index], q, x[..., self.quat_index + 4:]], axis=-1)
+        return x
 
     def _online_encoder(self, x):
         z = self.online_enc1(x)

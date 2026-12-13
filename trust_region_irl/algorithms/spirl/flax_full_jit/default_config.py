@@ -52,8 +52,17 @@ def get_config(algorithm_name):
     config.prediction_steps = 5
     config.spr_learning_mode = "decaying"   # paper protocol (SPIRL default): the SPR networks' step scale falls linearly from 1 to 0 over training | "standard" | "freeze"
 
+    config.canonical_quat = False   # True: the reward encoder gives the block quaternion the sign with w >= 0 (PushT; q and -q are the same rotation). Paper runs: False
+    config.reward_probe_every = 0   # > 0: write the reward on fixed T poses (PushT) every this many iterations to <run>/reward_probe (reward_probe.py; diagnostics)
+
     config.handle_absorbing_states = True
     config.reward_type = 'byol-embodiment-free'   # the reward never sees the arm joints (the policy and critic do)
     config.retraining = False
+    # Retraining (retraining=True) with a theta curriculum (ppo_retraining_curriculum): the reward theta follows the training's thetas
+    # (models/theta_matrix.npy), each for as many PPO gradient steps as the training used it, then the last one to the end. False: the
+    # checkpoint's theta for the whole run (ppo_retraining; paper runs)
+    config.retraining_curriculum = False
+    config.thetas_path = ""             # the thetas file; "" = theta_matrix.npy next to runner.load_model
+    config.curriculum_irl_nr_envs = 0   # nr_envs of the training run (its gradient steps per theta); 0 = the retraining's nr_envs
 
     return config

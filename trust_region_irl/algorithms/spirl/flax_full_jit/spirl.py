@@ -19,11 +19,13 @@ import re
 from flax.core import unfreeze
 import flax.serialization
 
+from trust_region_irl.algorithms.ppo_retraining.ppo_retraining import PPO_RETRAINING
 from trust_region_irl.algorithms.ppo_retraining_curriculum import PPO_RETRAINING_CURRICULUM
 from trust_region_irl.algorithms.spirl.flax_full_jit.general_properties import GeneralProperties
 from trust_region_irl.algorithms.spirl.flax_full_jit.policy import get_policy
 from trust_region_irl.algorithms.spirl.flax_full_jit.critic import get_critic
 from trust_region_irl.algorithms.spirl.flax_full_jit.discriminator import get_discriminator
+from trust_region_irl.algorithms.spirl.flax_full_jit.reward_probe import build_probe, ProbeWriter
 from trust_region_irl.algorithms.spirl.flax_full_jit.data_utils import prepare_expert_data, expert_data_spec, agent_windows, expert_windows
 
 rlx_logger = logging.getLogger("rl_x")
@@ -150,6 +152,17 @@ class SPIRL:
             raise ValueError("Parallel seeds are not supported yet. This is mainly limited by not being able to log mutliple wandb runs at the same time.")
 
         rlx_logger.info(f"Using device: {jax.default_backend()}")
+
+        # Reward probe (diagnostics, reward_probe.py): the reward on fixed T poses every reward_probe_every iterations
+        self.reward_probe_every = int(config.algorithm.get("reward_probe_every", 0))
+        self.probe_writer = None
+        if self.reward_probe_every > 0:
+            _data = prepare_expert_data(self.data_path)
+            _probe_states, _probe_meta = build_probe(_data["states"], _data["absorbing"], self.os_shape[0])
+            self.probe_states = jnp.asarray(_probe_states)
+            self.probe_goal = jnp.asarray(_probe_states[:1] * 0.0).at[0, 2].set(_probe_meta["z"]).at[0, 3].set(1.0)
+            self.probe_writer = ProbeWriter(run_path, self.reward_probe_every, _probe_states, _probe_meta)
+            rlx_logger.info(f"Reward probe: {len(_probe_states)} poses every {self.reward_probe_every} iterations -> {self.probe_writer.dir}")
 
         self.key = jax.random.PRNGKey(self.seed)
         self.key, policy_key, critic_key, discriminator_key, reset_key = jax.random.split(self.key, 5)
@@ -366,6 +379,14 @@ class SPIRL:
                     self.end_logging()
 
                 jax.debug.callback(callback, (pretrain_metrics, pretrain_iteration_step, parallel_seed_id))
+
+                if self.probe_writer is not None:
+                    _dummy_a = jnp.zeros((self.probe_states.shape[0],) + self.as_shape)
+                    _z = self.discriminator.apply(pretrain_state.params, self.probe_states, _dummy_a, method=self.discriminator._online_network)[0]
+                    _zg = self.discriminator.apply(pretrain_state.params, self.probe_goal, _dummy_a[:1], method=self.discriminator._online_network)[0]
+                    _emb_dist = jnp.linalg.norm(_z - _zg, axis=-1)
+                    jax.debug.callback(lambda it, d: self.probe_writer.write("pre", int(it) + 1, int((int(it) + 1) * self.batch_size), emb_dist=d),
+                                       pretrain_iteration_step, _emb_dist)
 
                 return (pretrain_state, env_state, key), None
 
@@ -873,6 +894,14 @@ class SPIRL:
                     combined_learning_iteration_step = (multi_learning_iteration_step * self.nr_updates_per_multi_learning_iteration) + learning_iteration_step + 1
                     jax.debug.callback(callback, (combined_metrics, learning_iteration_step, combined_learning_iteration_step, parallel_seed_id))
 
+                    if self.probe_writer is not None:
+                        _pa = jnp.zeros((self.probe_states.shape[0],) + self.as_shape)
+                        _r_corr = self.entropy_coef * self.discriminator.apply(corrected_reward_state.params, self.probe_states, _pa, method=self.discriminator._reward)
+                        _r_disc = self.entropy_coef * self.beta * self.discriminator.apply(discriminator_state.params, self.probe_states, _pa, method=self.discriminator._reward)
+                        _r_ppo = (1 - self.epsilon) * _r_corr + self.epsilon * _r_disc
+                        jax.debug.callback(lambda it, a, b, c: self.probe_writer.write("train", int(it), int(it) * self.batch_size, corrected=a, disc=b, ppo=c),
+                                           combined_learning_iteration_step, _r_corr, _r_disc, _r_ppo)
+
                     return (policy_state, critic_state, discriminator_state, corrected_reward_state, (expert_states, expert_actions, expert_next_states, expert_absorbing, expert_features), env_state, key), corrected_reward_state.params['params']['theta']  # the reward theta the policy uses (retraining / curriculum)
 
                 key, subkey = jax.random.split(key)
@@ -1172,8 +1201,11 @@ class SPIRL:
                 "|param|value|\n|-|-|\n%s" % ("\n".join([f"|{key}|{value}|" for key, value in all_config_items])),
             )
 
-        # Retraining is always the KL trust-region PPO on the checkpoint's fixed corrected reward (no curriculum)
-        model = PPO_RETRAINING_CURRICULUM(self.config, self.train_env, self.eval_env, run_path, writer, self.make_reward_function_fc())
+        # Retraining is the KL trust-region PPO on the checkpoint's corrected reward: its fixed theta (ppo_retraining), or with
+        # retraining_curriculum the training's thetas in order (ppo_retraining_curriculum); the encoder is the checkpoint's in both
+        retraining_class = PPO_RETRAINING_CURRICULUM if self.config.algorithm.get("retraining_curriculum", False) else PPO_RETRAINING
+        rlx_logger.info(f"Retraining with {retraining_class.__name__}")
+        model = retraining_class(self.config, self.train_env, self.eval_env, run_path, writer, self.make_reward_function_fc())
 
         try:
             model.train()

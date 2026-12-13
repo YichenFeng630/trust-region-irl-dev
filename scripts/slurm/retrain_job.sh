@@ -5,7 +5,7 @@
 #SBATCH -c 1
 #SBATCH --mem=16G
 # PPO from scratch on a frozen learned reward (retraining mode) of an IRL checkpoint: SPIRL (SPR encoder + corrected reward theta) or AIRL (g(s) of the
-# discriminator), always with the KL trust-region loss and absorbing-state handling (ppo_retraining_curriculum; no curriculum, the reward stays fixed).
+# discriminator), always with the KL trust-region loss and absorbing-state handling (ppo_retraining: the reward stays fixed; CURRICULUM=1: ppo_retraining_curriculum, SPIRL only).
 # The PPO settings are pinned (RETRAIN_PPO_ARGS, = SPIRL's PPO settings) so every reward is retrained the same way, whatever the source algorithm's config. The environment settings do not come from the checkpoint, so ENV_ARGS can change the dynamics (reward transfer).
 # Keeps best.model (highest deterministic eval return, true task reward) and latest.model. Submit from the repo root.
 #
@@ -16,7 +16,10 @@
 # PROJECT (reward_transfer), ETA (5: starting weight of the KL trust-region penalty in retraining, decaying linearly to 0; SPIRL training starts at 30), ALGO_ARGS,
 # ENV_ARGS, WANDB_ENTITY (trirl), SRC_FETCH ("<algo> <seed>", e.g. "spirl 1": if SRC_CKPT is missing, download that PushT training run's
 # latest checkpoint from W&B WANDB_ENTITY/SRC_PROJECT (default RSS_abstract_experiment) into experiments/runs/SRC_PROJECT/pusht_<algo>/
-# <algo>_pusht_s<seed>/models/, for accounts that cannot read the training account's files). The run is saved as <RUN_NAME>_ppo_retraining.
+# <algo>_pusht_s<seed>/models/, for accounts that cannot read the training account's files), CURRICULUM (0; 1: theta curriculum, SPIRL only:
+# the reward theta follows the training's thetas, each for as many PPO gradient steps as the training used it, then the last one to the
+# end; ppo_retraining_curriculum), THETAS (CURRICULUM=1: the thetas file, default theta_matrix.npy next to SRC_CKPT). The run is saved as
+# <RUN_NAME>_ppo_retraining.
 source "${REPO:-${SLURM_SUBMIT_DIR:-$PWD}}/scripts/slurm/common.sh"   # REPO (exported) lets jobs be submitted from anywhere
 : "${SRC_CKPT:?set SRC_CKPT to an IRL model archive}"
 ENV_NAME=${ENV_NAME:-balance_fr3_mjx}; IMPL=${IMPL:-warp}; SEED=${SEED:-0}; NR_ENVS=${NR_ENVS:-4096}; STEPS=${STEPS:-400e6}; ETA=${ETA:-5}; ALGO=${ALGO:-spirl.flax_full_jit}; EXP_NAME=${EXP_NAME:-ppo_retrain}   # EXP_NAME: the W&B group and run folder
@@ -34,10 +37,17 @@ fi
 SRC=$([[ -f "$REPO/$SRC_CKPT" ]] && echo "$REPO/$SRC_CKPT" || echo "$SRC_CKPT")
 [[ -f "$SRC" ]] || { echo "reward checkpoint not found: $SRC_CKPT (did its training run finish?)"; exit 6; }
 CK=$LOG_DIR/ckpt_${RUN_NAME}_${SLURM_JOB_ID}; mkdir -p "$CK"; cp "$SRC" "$CK/reward.model.zip"
-echo "$(describe) | $ALGO reward from $SRC_CKPT | env $ENV_NAME ($IMPL) [$ENV_ARGS] | seed $SEED | steps $STEPS | console $LOG"
+CURRICULUM_ARGS=""
+if [[ ${CURRICULUM:-0} == 1 ]]; then   # the thetas go next to the private copy, where ppo_retraining_curriculum looks for them
+  [[ $ALGO == spirl* ]] || { echo "CURRICULUM=1 needs a SPIRL checkpoint (ALGO $ALGO has no thetas)"; rm -rf "$CK"; exit 6; }
+  TH=${THETAS:-$(dirname "$SRC")/theta_matrix.npy}; [[ $TH == /* || ! -f "$REPO/$TH" ]] || TH=$REPO/$TH
+  [[ -f "$TH" ]] || { echo "theta curriculum: thetas file not found: $TH"; rm -rf "$CK"; exit 6; }
+  cp "$TH" "$CK/theta_matrix.npy"; CURRICULUM_ARGS="--algorithm.retraining_curriculum=True"
+fi
+echo "$(describe) | $ALGO reward from $SRC_CKPT${CURRICULUM_ARGS:+ (theta curriculum: $TH)} | env $ENV_NAME ($IMPL) [$ENV_ARGS] | seed $SEED | steps $STEPS | console $LOG"
 GPU_CSV=${LOG%.console}.gpu.csv; gpu_monitor_start "$GPU_CSV"   # nvidia-smi every 5 s, to W&B at the end (common.sh)
 cd "$REPO/experiments"
-python -u experiment.py --algorithm.name=$ALGO --algorithm.retraining=True --algorithm.init_eta=$ETA --algorithm.total_timesteps=$STEPS $RETRAIN_PPO_ARGS ${ALGO_ARGS} \
+python -u experiment.py --algorithm.name=$ALGO --algorithm.retraining=True --algorithm.init_eta=$ETA --algorithm.total_timesteps=$STEPS $RETRAIN_PPO_ARGS ${ALGO_ARGS} $CURRICULUM_ARGS \
   --environment.name=$ENV_NAME --environment.nr_envs=$NR_ENVS --environment.seed=$SEED --environment.impl=$IMPL ${ENV_ARGS} \
   --runner.mode=test --runner.load_model="$CK/reward.model.zip" --runner.track_tb=False --runner.track_console=False --runner.track_wandb=False \
   --runner.save_model=False --runner.wandb_entity=$WANDB_ENTITY --runner.project_name=$PROJECT --runner.exp_name=$EXP_NAME --runner.run_name=$RUN_NAME > "$LOG" 2>&1 &

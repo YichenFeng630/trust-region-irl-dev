@@ -1086,7 +1086,7 @@ class TRIRL_PPO:
             model = PPO_RETRAINING_CURRICULUM(self.config, self.train_env, self.eval_env, run_path, writer, reward_function)
         else:
             print("TRAINING WITHOUT CURRICULUM MODE")
-            reward_function = self.make_reward_function()
+            reward_function = self.make_reward_function_fc()   # ppo_retraining calls the reward with the checkpoint's theta first
             model = PPO_RETRAINING(self.config, self.train_env, self.eval_env, run_path, writer, reward_function)
 
         try:

@@ -847,7 +847,7 @@ class TRIRL_PPO:
         Runs TRIRL's own correction (make_chunked_ensemble_rew_correct) over the saved buffer with each discriminator's saved eta:
         the corrected reward TRIRL's next iteration would compute over this buffer, without adding a new discriminator. With
         maximum_eta every buffer entry has one eta, so it is broadcast to the retraining batch. Already scaled by entropy_coef, as in
-        training. Signature of ppo_retraining_curriculum: (theta, states, actions, next_states, absorbing, log_probs) with batch shape
+        training. Signature of ppo_retraining: (theta, states, actions, next_states, absorbing, log_probs) with batch shape
         (nr_steps, nr_envs); theta is unused (TRIRL has none)."""
         if self.reward_fn_approximator:
             raise NotImplementedError("Retraining uses the discriminator buffer; train with reward_fn_approximator=False")
@@ -910,8 +910,8 @@ class TRIRL_PPO:
             writer.add_text("hyperparameters", "|param|value|\n|-|-|\n%s" % ("\n".join([f"|{key}|{value}|" for key, value in all_config_items])))
 
         # Retraining is always the KL trust-region PPO with absorbing-state handling (as for SPIRL and AIRL), on the fixed reward
-        from trust_region_irl.algorithms.ppo_retraining_curriculum import PPO_RETRAINING_CURRICULUM
-        model = PPO_RETRAINING_CURRICULUM(self.config, self.train_env, self.eval_env, run_path, writer, self.make_reward_function())
+        from trust_region_irl.algorithms.ppo_retraining.ppo_retraining import PPO_RETRAINING
+        model = PPO_RETRAINING(self.config, self.train_env, self.eval_env, run_path, writer, self.make_reward_function())
 
         try:
             model.train()

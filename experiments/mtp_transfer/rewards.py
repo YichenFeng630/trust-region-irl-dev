@@ -112,7 +112,8 @@ def _spirl_reward(checkpoint, config):
         indices = _input_indices({"embodiment_free_reward": True}, first_kernel)
     else:
         raise ValueError(f"unknown SPIRL reward_type {reward_type}")
-    byol = BYOL(input_indices=indices)
+    # canonical_quat (SPIRL option): the encoder gives the block quaternion (entries 3-6 of its input) the sign with w >= 0
+    byol = BYOL(input_indices=indices, quat_index=3 if config.get("canonical_quat", False) else -1)
     params = jax.tree_util.tree_map(jnp.asarray, params)
 
     def fn(observation, action):

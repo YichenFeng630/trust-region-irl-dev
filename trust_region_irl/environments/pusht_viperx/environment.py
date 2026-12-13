@@ -282,6 +282,7 @@ class PushTViperX:
             low=-jnp.inf, high=jnp.inf, shape=(10 + 2 * len(ARM_JOINT_NAMES),), dtype=jnp.float32)
         # obs = block pos (3), block quat (4), ee pos rel goal (3), arm joint pos (5) and vel (5); the reward sees the T's pose only (the first 7), as in pusht_mjx
         self.encoder_input_indices = tuple(range(0, 7))
+        self.encoder_quat_index = 3   # the block quaternion (wxyz) starts at entry 3 of the encoder input (canonical_quat)
         if self.feature_fn == "state_action":
             feature_dim = self.single_observation_space.shape[0] + self.single_action_space.shape[0]
         elif self.feature_fn == "base":

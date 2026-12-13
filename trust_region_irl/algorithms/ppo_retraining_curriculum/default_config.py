@@ -58,5 +58,7 @@ def get_config(algorithm_name):
     config.handle_absorbing_states = True
     config.reward_type = 'feature-based' # options: feature-based, boltzmann-feature-based
     config.retraining = False
+    config.thetas_path = ""             # theta curriculum: the IRL run's thetas file; "" = theta_matrix.npy next to runner.load_model
+    config.curriculum_irl_nr_envs = 0   # nr_envs of the IRL run (its gradient steps per theta); 0 = the retraining's nr_envs
 
     return config

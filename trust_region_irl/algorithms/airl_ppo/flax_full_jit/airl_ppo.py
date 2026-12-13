@@ -711,7 +711,7 @@ class AIRL_PPO:
 
         Training weighs the reward f against the policy entropy as 1 : w (policy reward f - w log pi); with the retraining PPO's
         entropy bonus entropy_coef, the reward entropy_coef / w * g keeps that ratio. with_theta: signature of
-        ppo_retraining_curriculum, which passes a reward theta first (unused here: the AIRL reward has none)."""
+        ppo_retraining, which passes a reward theta first (unused here: the AIRL reward has none)."""
         discriminator = self.discriminator
         discriminator_params = self.discriminator_state.params
         entropy_coef = self.entropy_coef / self.log_pi_weight   # training weighs reward f against entropy as 1 : w; the retraining PPO's entropy bonus is entropy_coef
@@ -762,8 +762,8 @@ class AIRL_PPO:
             writer.add_text("hyperparameters", "|param|value|\n|-|-|\n%s" % ("\n".join([f"|{key}|{value}|" for key, value in all_config_items])))
 
         # Retraining is always the KL trust-region PPO with absorbing-state handling (as for SPIRL), on the fixed reward
-        from trust_region_irl.algorithms.ppo_retraining_curriculum import PPO_RETRAINING_CURRICULUM
-        model = PPO_RETRAINING_CURRICULUM(self.config, self.train_env, self.eval_env, run_path, writer, self.make_reward_function(with_theta=True))
+        from trust_region_irl.algorithms.ppo_retraining.ppo_retraining import PPO_RETRAINING
+        model = PPO_RETRAINING(self.config, self.train_env, self.eval_env, run_path, writer, self.make_reward_function(with_theta=True))
 
         try:
             model.train()

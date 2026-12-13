@@ -17,6 +17,8 @@ Outputs in OUTPUT_DIR:
 
 --run-suffix S (e.g. _k3, a variant of the paper runs): the runs RUNS_DIR/pusht_<algo>S/<algo>_pusht_s<k>S/ instead, W&B group
 pusht_mtp_<algo>S, name <algo>_pusht_s<k>S_mtp.
+--experiment E (e.g. single_position): the runs are in RUNS_DIR/E/<algo>_pusht_s<k>S/ instead of RUNS_DIR/pusht_<algo>S/.
+--wandb-group G: the W&B group of the MTP runs instead of pusht_mtp_<algo>S.
 
 W&B (--wandb-project): one run per reward, entity --wandb-entity, group pusht_mtp_<algo>, name <algo>_pusht_s<k>_mtp (the
 paper's convention: <algo>_pusht_s<k> trained the reward, as <algo>_pusht_s<k>_retrain / _transfer); the baseline is one run,
@@ -41,7 +43,7 @@ from pathlib import Path
 import numpy as np
 
 import mtp_runner
-from fetch_checkpoints import fetch_checkpoints
+from fetch_checkpoints import experiment_folder, fetch_checkpoints
 from poses import poses_from_seeds
 from mtp_runner import run_mtp
 from rewards import ALGORITHMS, load_reward
@@ -66,10 +68,10 @@ def wandb_run_name(run_name, robot="fr3"):
     return f"{run_name}_mtp" if robot == "fr3" else f"{run_name}_mtp_viperx"
 
 
-def find_runs(runs_dir, algorithm, checkpoint, training_seeds=None, suffix=""):
+def find_runs(runs_dir, algorithm, checkpoint, training_seeds=None, suffix="", experiment=""):
     """[(run_name, checkpoint_path)] of the PushT training runs of an algorithm, sorted by training seed
-    (suffix: the runs pusht_<algo><suffix>/<algo>_pusht_s<k><suffix>, e.g. _k3)."""
-    experiment_dir = Path(runs_dir) / f"pusht_{algorithm}{suffix}"
+    (suffix: the runs pusht_<algo><suffix>/<algo>_pusht_s<k><suffix>, e.g. _k3; experiment: their folder, if not pusht_<algo><suffix>)."""
+    experiment_dir = Path(runs_dir) / experiment_folder(algorithm, suffix, experiment)
     runs = []
     for run_dir in sorted(experiment_dir.glob(f"{algorithm}_pusht_s*")) if experiment_dir.is_dir() else []:
         match = re.fullmatch(rf"{algorithm}_pusht_s(\d+){re.escape(suffix)}", run_dir.name)
@@ -129,6 +131,9 @@ def main():
                         help="Only these training runs (<algo>_pusht_s<k>, k as given); default: every run found")
     parser.add_argument("--run-suffix", type=str, default="",
                         help="Variant runs: pusht_<algo>SUFFIX/<algo>_pusht_s<k>SUFFIX (e.g. _k3); W&B group pusht_mtp_<algo>SUFFIX")
+    parser.add_argument("--experiment", type=str, default="",
+                        help="Folder of the training runs under --runs-dir (default pusht_<algo>SUFFIX), e.g. single_position")
+    parser.add_argument("--wandb-group", type=str, default="", help="W&B group of the MTP runs (default pusht_mtp_<algo>SUFFIX)")
     parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR, help="Folder holding pusht_<algo>/<algo>_pusht_s<k>/")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR, help="Path to the output directory")
     parser.add_argument("--parallel-mtp", type=str, default="true", choices=["true", "false"],
@@ -154,9 +159,9 @@ def main():
         for algo in args.algorithms:
             if algo != BASELINE:
                 fetch_checkpoints(args.runs_dir, algo, args.training_seeds, args.checkpoint, args.wandb_entity, source_project,
-                                  suffix=args.run_suffix)
+                                  suffix=args.run_suffix, experiment=args.experiment)
 
-    runs = {algo: [(BASELINE_RUN, None)] if algo == BASELINE else find_runs(args.runs_dir, algo, args.checkpoint, args.training_seeds, args.run_suffix)
+    runs = {algo: [(BASELINE_RUN, None)] if algo == BASELINE else find_runs(args.runs_dir, algo, args.checkpoint, args.training_seeds, args.run_suffix, args.experiment)
             for algo in args.algorithms}
     for algo, algo_runs in runs.items():
         print(f"{algo.upper()}: {len(algo_runs)} runs: {', '.join(name for name, _ in algo_runs) or 'none'}")
@@ -164,7 +169,7 @@ def main():
         raise FileNotFoundError(f"No {args.checkpoint} checkpoints of {args.algorithms} under {args.runs_dir}")
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    info = {"runs_dir": str(args.runs_dir), "run_suffix": args.run_suffix, "algorithms": args.algorithms, "checkpoint": args.checkpoint,
+    info = {"runs_dir": str(args.runs_dir), "run_suffix": args.run_suffix, "experiment": args.experiment, "algorithms": args.algorithms, "checkpoint": args.checkpoint,
             "training_runs": {a: [n for n, _ in r] for a, r in runs.items()}, "poses_seeds": seeds,
             "success_threshold": args.success_threshold, "success_mode": args.success_mode, "parallel_mtp": parallel, "robot": args.robot,
             "mtp": {name.lower(): getattr(mtp_runner, name) for name in MTP_SETTINGS}}
@@ -185,7 +190,7 @@ def main():
             wandb_run = None
             if args.wandb_project:
                 import wandb
-                wandb_run = wandb.init(entity=args.wandb_entity, project=args.wandb_project, group=wandb_group(algo, args.robot, "" if algo == BASELINE else args.run_suffix),
+                wandb_run = wandb.init(entity=args.wandb_entity, project=args.wandb_project, group=args.wandb_group or wandb_group(algo, args.robot, "" if algo == BASELINE else args.run_suffix),
                                        name=wandb_run_name(run_name, args.robot), job_type="mtp", dir=str(args.output_dir),
                                        config={**info, "algorithm": algo, "source_run": "-" if baseline else run_name,
                                                "checkpoint_file": checkpoint_name, "cost": cost})

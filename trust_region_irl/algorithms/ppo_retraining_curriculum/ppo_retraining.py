@@ -20,8 +20,6 @@ from trust_region_irl.algorithms.ppo_retraining_curriculum.general_properties im
 from trust_region_irl.algorithms.ppo_retraining_curriculum.policy import get_policy
 from trust_region_irl.algorithms.ppo_retraining_curriculum.critic import get_critic
 
-from trust_region_irl.algorithms.ppo_retraining.ppo_retraining import PPO_RETRAINING
-
 rlx_logger = logging.getLogger("rl_x")
 
 class Batch:
@@ -37,6 +35,11 @@ class Batch:
         self.returns = returns
 
 class PPO_RETRAINING_CURRICULUM:
+    """ppo_retraining (PPO from scratch with the KL trust-region loss and absorbing-state handling) with a theta curriculum: the reward
+    theta follows the IRL training's corrected-reward thetas (models/theta_matrix.npy of a SPIRL run, one row per IRL iteration), from
+    the first row to the last. Theta i is used for as many PPO gradient steps as the IRL training used it for (one IRL iteration:
+    nr_epochs * nr_minibatches of the IRL run's config); when retraining has more gradient steps than that, the last theta is kept until
+    the end. The reward's encoder is the loaded checkpoint's for every theta (the thetas only are replayed)."""
     def __init__(self, config, train_env, eval_env, run_path, writer, reward_function=None):
         self.config = config
         self.train_env = train_env
@@ -105,8 +108,8 @@ class PPO_RETRAINING_CURRICULUM:
         # Use the saved reward function
         self.reward_function = reward_function
 
-        # Fixed reward theta (no theta curriculum): the corrected-reward theta stored in the loaded TRIRL checkpoint,
-        # so theta and the encoder of the reward come from the same point of TRIRL training
+        # Theta curriculum: the reward's encoder comes from the loaded checkpoint (reward_function), the thetas from the IRL run's
+        # theta_matrix.npy (algorithm.thetas_path, default: next to the checkpoint)
         if not (hasattr(config.runner, "load_model") and config.runner.load_model):
             raise ValueError("runner.load_model must point to the IRL checkpoint whose reward is retrained on")
         checkpoint_path = os.path.abspath(config.runner.load_model)
@@ -123,16 +126,38 @@ class PPO_RETRAINING_CURRICULUM:
             metadata = getattr(metadata, "tree", metadata)
             restore_args = jax.tree_util.tree_map(lambda _: orbax.checkpoint.RestoreArgs(restore_type=np.ndarray), metadata)
             checkpoint = checkpointer.restore(unpack_dir, restore_args=restore_args)
-            if "corrected_reward" in checkpoint:
-                self.theta = jnp.array(np.asarray(checkpoint["corrected_reward"]["params"]["params"]["theta"]))
-            else:   # AIRL / TRIRL checkpoints: the reward function is fully defined by the checkpoint and ignores theta
-                self.theta = jnp.zeros((1,), dtype=jnp.float32)
+            if "corrected_reward" not in checkpoint:
+                raise ValueError(f"{checkpoint_path} has no corrected-reward theta (an AIRL / TRIRL checkpoint?): the theta curriculum needs a SPIRL checkpoint")
+            final_theta = np.asarray(checkpoint["corrected_reward"]["params"]["params"]["theta"], dtype=np.float32)
+            with open(os.path.join(unpack_dir, "config_algorithm.json"), "r") as f:
+                irl_config = json.load(f)   # the IRL run's settings (the retraining config's algorithm.* are the retraining's)
         finally:
             shutil.rmtree(unpack_dir)
-        if "corrected_reward" in checkpoint:
-            rlx_logger.info(f"Loaded the corrected-reward theta (shape {self.theta.shape}) from {checkpoint_path}.")
-        else:
-            rlx_logger.info(f"No corrected-reward theta in {checkpoint_path}: using the reward function of the loaded algorithm as is.")
+
+        self.thetas_path = os.path.abspath(config.algorithm.get("thetas_path", "") or os.path.join(os.path.dirname(checkpoint_path), "theta_matrix.npy"))
+        if not os.path.isfile(self.thetas_path):
+            raise ValueError(f"theta curriculum: no thetas file {self.thetas_path} (set algorithm.thetas_path to the IRL run's models/theta_matrix.npy)")
+        thetas = np.asarray(np.load(self.thetas_path), dtype=np.float32)
+        if thetas.ndim != 2 or thetas.shape[0] == 0 or thetas.shape[1] != final_theta.shape[0]:
+            raise ValueError(f"theta curriculum: {self.thetas_path} has shape {thetas.shape}, expected (nr_thetas, {final_theta.shape[0]})")
+        self.thetas = jnp.asarray(thetas)
+        self.nr_thetas = int(thetas.shape[0])
+        # PPO gradient steps per theta: the IRL run used each theta for one iteration, nr_epochs passes over nr_envs * nr_steps samples in
+        # minibatches of minibatch_size. The checkpoint stores no environment config: the IRL run's nr_envs is taken to be the retraining's
+        # unless algorithm.curriculum_irl_nr_envs is set (> 0).
+        irl_nr_envs = int(config.algorithm.get("curriculum_irl_nr_envs", 0) or self.nr_envs)
+        self.irl_grad_steps_per_theta = int(irl_config["nr_epochs"]) * ((irl_nr_envs * int(irl_config["nr_steps"])) // int(irl_config["minibatch_size"]))
+        self.grad_steps_per_iteration = self.nr_epochs * self.nr_minibatches
+        if self.irl_grad_steps_per_theta <= 0:
+            raise ValueError(f"theta curriculum: {self.irl_grad_steps_per_theta} gradient steps per theta (IRL config {irl_config.get('nr_epochs')} epochs, "
+                             f"{irl_nr_envs} envs x {irl_config.get('nr_steps')} steps, minibatch {irl_config.get('minibatch_size')})")
+        nr_iterations_to_last = -(-(self.nr_thetas - 1) * self.irl_grad_steps_per_theta // self.grad_steps_per_iteration)
+        rlx_logger.info(f"Theta curriculum: {self.nr_thetas} thetas from {self.thetas_path}, {self.irl_grad_steps_per_theta} IRL gradient steps per theta, "
+                        f"{self.grad_steps_per_iteration} per retraining iteration; the last theta from retraining iteration {nr_iterations_to_last} "
+                        f"({nr_iterations_to_last * self.batch_size / 1e6:.1f} M env steps) of {int(self.nr_updates)}.")
+        if not np.allclose(thetas[-1], final_theta, rtol=1e-5, atol=1e-7):
+            rlx_logger.warning(f"Theta curriculum: the last theta of {self.thetas_path} is not the checkpoint's corrected-reward theta "
+                               f"(max abs diff {np.max(np.abs(thetas[-1] - final_theta)):.3g}): the checkpoint is not the IRL run's last one")
 
         if self.evaluation_and_save_frequency % self.batch_size != 0:
             raise ValueError("Evaluation and save frequency must be a multiple of batch size")
@@ -201,8 +226,11 @@ class PPO_RETRAINING_CURRICULUM:
 
                     current_global_iteration = (multi_learning_iteration_step * self.nr_updates_per_multi_learning_iteration) + learning_iteration_step
 
-                    # Fixed reward theta for the whole training (no theta curriculum)
-                    current_theta = self.theta
+                    # Theta curriculum: theta i until i * irl_grad_steps_per_theta gradient steps are done, then i + 1; the last one to the end
+                    # (integer arithmetic: the iteration counter is a float when total_timesteps is one, e.g. 400e6)
+                    iteration = jnp.asarray(current_global_iteration).astype(jnp.int32)
+                    theta_index = jnp.minimum((iteration * self.grad_steps_per_iteration) // self.irl_grad_steps_per_theta, self.nr_thetas - 1)
+                    current_theta = self.thetas[theta_index]
 
                     # Success-threshold curriculum: pick the threshold from the env steps done before this rollout
                     if self.curriculum_success:
@@ -437,6 +465,7 @@ class PPO_RETRAINING_CURRICULUM:
                     optimization_metrics["loss/trust_region_penalty"] = eta * jnp.mean(optimization_metrics["loss/trust_region_loss"])   # the penalty term added to the loss (epoch / minibatch mean)
                     optimization_metrics["reward/learnt_mean"] = jnp.mean(learnt_rewards)
                     optimization_metrics["reward/learnt_std"] = jnp.std(learnt_rewards)
+                    optimization_metrics["curriculum/theta_index"] = theta_index
 
                     # Logging
                     combined_metrics = {**infos, **optimization_metrics}
@@ -601,6 +630,11 @@ class PPO_RETRAINING_CURRICULUM:
         # Which TRIRL reward this policy was retrained on, and the threshold setup (read by evaluate_model.py --retrained)
         retraining_info = {
             "reward_model": self.reward_model_path,
+            "theta_curriculum": True,
+            "thetas_path": self.thetas_path,
+            "nr_thetas": self.nr_thetas,
+            "irl_grad_steps_per_theta": self.irl_grad_steps_per_theta,
+            "grad_steps_per_iteration": self.grad_steps_per_iteration,
             "curriculum_success": bool(self.curriculum_success),
             "success_threshold": float(self.config.environment.get("success_threshold", float("nan"))),
             "success_threshold_values": self.config.environment.get("success_threshold_values", ""),
@@ -632,6 +666,7 @@ class PPO_RETRAINING_CURRICULUM:
         for key, value in loaded_algorithm_config.items():
             if f"algorithm.{key}" not in explicitly_set_algorithm_params and key in config.algorithm:
                 config.algorithm[key] = value
+        from trust_region_irl.algorithms.ppo_retraining.ppo_retraining import PPO_RETRAINING   # a retrained policy loads without thetas
         model = PPO_RETRAINING(config, train_env, eval_env, run_path, writer)
 
         target = {

@@ -204,6 +204,7 @@ class PushT:
             low=-jnp.inf, high=jnp.inf, shape=(24,), dtype=jnp.float32)
         # obs = block pos (3), block quat (4), ee pos rel goal (3), arm joint pos (7) and vel (7); the reward sees the T's pose only (the first 7), as Mohammed's PushT runs (byol-task-based-observation); paper decision 2026-11-29
         self.encoder_input_indices = tuple(range(0, 7))
+        self.encoder_quat_index = 3   # the block quaternion (wxyz) starts at entry 3 of the encoder input (canonical_quat)
         if self.feature_fn == "state_action":
             feature_dim = self.single_observation_space.shape[0] + self.single_action_space.shape[0]
         elif self.feature_fn == "base":
