@@ -8,6 +8,7 @@ each part. Installation is in [install.md](install.md).
 - [How a run is put together](#how-a-run-is-put-together)
 - [Environments](#environments): [PushT](#pusht-pusht_mjx), [pizza](#pizza-spreading-pizza_dr_mjx), [ball balancing](#ball-balancing-balance_fr3_mjx)
 - [Algorithms](#algorithms): [SPIRL](#spirl-trirl-with-self-predictive-representations-spirlflax_full_jit), [PPO on a learned reward](#ppo-on-a-learned-reward-retraining), [PPO baseline](#ppo-baseline-ppo_bestflax_full_jit)
+- [H5 and H5-channel merge](#h5-and-h5-channel-merge)
 - [Runner options](#runner-options)
 - [Running on a Slurm cluster](#running-on-a-slurm-cluster)
 - [Expert data](#expert-data)
@@ -25,7 +26,7 @@ Run from the `experiments` folder, since dataset paths are relative to it.
 ```bash
 cd experiments
 python experiment.py \
-  --algorithm.name=spirl.flax_full_jit --algorithm.data_path=../trirl_dataset/rl_expert/balance_fr3_varied_300.npz \
+  --algorithm.name=spirl.flax_full_jit --algorithm.data_path=../trirl_dataset/rl_expert/balance_fr3_varied30s_300_hist.npz \
   --algorithm.reward_type=byol-embodiment-free --algorithm.total_timesteps=500e6 \
   --environment.name=balance_fr3_mjx --environment.impl=warp --environment.nr_envs=4096 --environment.seed=0 \
   --runner.mode=train --runner.save_model=True --runner.track_console=True
@@ -152,17 +153,17 @@ trust-region step) and updates the policy with PPO under a trust-region term.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `total_timesteps` | 2e9 | environment steps of TRIRL training (the pretraining comes on top) |
+| `total_timesteps` | 400e6 | environment steps of TRIRL training (the pretraining comes on top) |
 | `learning_rate`, `anneal_learning_rate` | 4e-4, True | policy and critic learning rate, linearly annealed to 0 |
 | `nr_steps` | 128 | rollout length per environment and iteration (one batch = nr_envs × nr_steps) |
-| `nr_epochs`, `minibatch_size` | 10, 32768 | PPO epochs and minibatch size per iteration |
-| `gamma`, `gae_lambda` | 0.99, 0.9 | discount and GAE λ |
-| `clip_range` | 0.1 | PPO ratio clip |
+| `nr_epochs`, `minibatch_size` | 10, 512 | PPO epochs and minibatch size per iteration |
+| `gamma`, `gae_lambda` | 0.99, 0.95 | discount and GAE λ |
+| `clip_range` | 0.2 | PPO ratio clip |
 | `entropy_coef` | 0.001 | entropy weight; also the reward scale (β = 1/entropy_coef) |
 | `critic_coef`, `max_grad_norm` | 1.0, 5.0 | critic loss weight, gradient clipping |
-| `std_dev` | 1.0 | initial policy standard deviation |
+| `std_dev` | 0.4 | initial policy standard deviation |
 | `action_clipping_and_rescaling` | False | clip actions to [-1, 1] and rescale them to the env's action bounds |
-| `evaluation_and_save_frequency` | -1 | environment steps between deterministic evaluations and saves (-1: only at the end) |
+| `evaluation_and_save_frequency` | 5242880 | environment steps between deterministic evaluations and saves (-1: only at the end) |
 | `evaluation_active` | True | run the evaluation (it also picks `best.model`) |
 
 **IRL**
@@ -170,12 +171,12 @@ trust-region step) and updates the policy with PPO under a trust-region term.
 | Parameter | Default | Meaning |
 |---|---|---|
 | `data_path` | | expert dataset (`.npz`, relative to `experiments/`) |
-| `reward_type` | byol-observation-based | reward input: `byol-observation-based` (full observation), `byol-embodiment-free` (the env's `encoder_input_indices`), `byol-task-based-observation` (PushT's T pose, 0-6) |
-| `epsilon` | 0.69 | step size of the reward correction |
-| `init_eta`, `const_eta` | 100, False | weight of the policy trust-region term; linearly annealed to 0 unless constant |
+| `reward_type` | byol-embodiment-free | reward input: `byol-observation-based` (full observation), `byol-embodiment-free` (the env's `encoder_input_indices`), `byol-task-based-observation` (PushT's T pose, 0-6) |
+| `epsilon` | 0.2 | step size of the reward correction |
+| `init_eta`, `const_eta` | 30, False | weight of the policy trust-region term; linearly annealed to 0 unless constant |
 | `env_reward_frac` | 0.0 | share of the environment reward mixed in (0 = pure IRL) |
-| `learning_rate_disc`, `nr_epochs_disc` | 2e-4, 30 | encoder and discriminator learning rate and epochs per iteration |
-| `gp_lambda`, `gp_alpha` | 0.033, 0.5 | gradient-penalty weight on the discriminator, and where between expert and agent sample it is taken |
+| `learning_rate_disc`, `nr_epochs_disc` | 1e-4, 10 | encoder and discriminator learning rate and epochs per iteration |
+| `gp_lambda`, `gp_alpha` | 0.5, 0.5 | gradient-penalty weight on the discriminator, and where between expert and agent sample it is taken |
 | `handle_absorbing_states` | True | treat episode ends as absorbing states with their own reward |
 | `nr_hidden_units_disc` | 256 | not used by the SPR encoder (fixed sizes in `byol.py`) |
 
@@ -183,8 +184,8 @@ trust-region step) and updates the policy with PPO under a trust-region term.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `pretrain_env_steps` | 50e6 | environment steps of encoder-only pretraining before TRIRL (not counted in `total_timesteps`) |
-| `prediction_steps` | 1 | k: the encoder predicts the embeddings of the next k states from the current one and the k actions |
+| `pretrain_env_steps` | 200e6 | environment steps of encoder-only pretraining before TRIRL (not counted in `total_timesteps`) |
+| `prediction_steps` | 5 | k: the encoder predicts the embeddings of the next k states from the current one and the k actions |
 | `target_momentum` | 0.99 | EMA rate of the target encoder |
 | `warmup_env_steps` | 0 | TRIRL steps during which the discriminator loss does not train the encoder |
 | `w_disc_loss` | 1.0 | weight of the discriminator loss next to the BYOL loss |
@@ -195,7 +196,7 @@ trust-region step) and updates the policy with PPO under a trust-region term.
 |---|---|---|
 | `retraining` | False | with `--runner.mode=test` and a loaded model: train a new PPO policy on the frozen learned reward (below) |
 
-Settings used for the 500M pizza and ball-balancing runs:
+Historical settings for the 500M pizza and ball-balancing runs (the RSS examples below use 400M steps).
 ```
 --algorithm.total_timesteps=500e6 --algorithm.pretrain_env_steps=25e6 --algorithm.prediction_steps=5
 --algorithm.reward_type=byol-embodiment-free --algorithm.clip_range=0.2 --algorithm.epsilon=0.2 --algorithm.init_eta=30
@@ -204,14 +205,14 @@ Settings used for the 500M pizza and ball-balancing runs:
 --environment.nr_envs=4096 --environment.impl=warp
 ```
 
-Each save writes `latest.model.zip` and, when the deterministic evaluation return reaches a new high, `best.model.zip`,
+Each save writes `latest.model.zip` and, when the deterministic evaluation score reaches a new high, `best.model.zip`,
 plus `theta_matrix.npy` (the corrected reward weights of every iteration).
 
 ### PPO on a learned reward (retraining)
 
-Trains a new PPO policy from scratch on the frozen reward of a TRIRL-SPR model: its encoder and corrected reward
-weights. Nothing about the reward is updated. The environment options are not taken from the model, so the same reward
-can be used on changed dynamics.
+PPO trains a new policy from scratch. By default it freezes the checkpoint encoder and corrected reward weights.
+To select a different frozen reward, see [H5 and H5-channel merge](#h5-and-h5-channel-merge).
+The environment options come from the new run, so you can also test changed dynamics.
 
 ```bash
 cd experiments
@@ -224,6 +225,87 @@ python experiment.py --algorithm.name=spirl.flax_full_jit --algorithm.retraining
 PPO settings come from the loaded model unless given on the command line. The run is saved as `<run_name>_ppo_retraining`
 with `latest.model` and `best.model`. Loading unpacks the archive next to itself, so give parallel runs their own copy
 (`scripts/slurm/retrain_job.sh` does).
+
+### H5 and H5-channel merge
+
+Train SPIRL once and use the same source run to train fresh PPO policies. H5 averages raw discriminator
+logits, with each head paired with its own encoder. H5-channel merge approximates that average with one network.
+Both exports leave the online policy's reward unchanged. See [H5 implementation and tests](h5.md) for details.
+
+| Training flag | Files written under the source run's `models/` at the end of training |
+|---|---|
+| Omit `--algorithm.h5_export` (default) | Standard SPIRL checkpoints only, no H5 export |
+| `--algorithm.h5_export=h5` | `h5.npz` |
+| `--algorithm.h5_export=channel` | `h5_channel_merge.npz` |
+| `--algorithm.h5_export=both` | Both files from the same discriminator snapshots |
+
+Set `--algorithm.h5_every=10` (default) to sample every tenth IRL update after pretraining.
+The RSS schedule gives 76 members from updates 10 through 760. Use one seed per job and enable model saving.
+An older `latest.model.zip` or `theta_matrix.npy` alone cannot reconstruct the sampled encoders and raw heads.
+
+**Run a paired comparison on Slurm**
+
+Run the following Bash block from the **repository root** after [cluster setup](#running-on-a-slurm-cluster).
+Set `WANDB_ENTITY` to a team or account you can write to. The block submits one source job and two PPO jobs.
+Slurm starts the PPO jobs only after the source job succeeds. Choose a new project or run name for repeat runs.
+
+```bash
+(
+  set -e
+  : "${WANDB_ENTITY:?Set WANDB_ENTITY to your W&B entity first}"
+  export WANDB_ENTITY PROJECT=spirl_h5 SEED=0 ALGO=spirl.flax_full_jit
+  export NR_ENVS=4096 IMPL=warp SAVE=True CURRICULUM=0
+  source scripts/paper/tasks.sh
+  task=pusht                         # pusht, pizza, or balance
+  target=$task                       # use pusht_viperx for PushT transfer
+
+  export ENV_NAME="$(task_env "$task")" ENV_ARGS="$(task_envargs "$task")"
+  export EXP_NAME="${task}_source" RUN_NAME="spirl_s${SEED}"
+  export ALGO_ARGS="$(task_args "$task" "$ALGO") --algorithm.nr_disc_steps=10240 --algorithm.learning_rate_disc=1e-4 --algorithm.h5_export=both --algorithm.h5_every=10"
+  models="$PWD/experiments/runs/$PROJECT/$EXP_NAME/$RUN_NAME/models"
+  job=$(sbatch --parsable --gres="gpu:$(task_gpu "$task"):1" -t 24:00:00 scripts/slurm/train_job.sh)
+  echo "Source job $job"
+
+  export SRC_CKPT="$models/latest.model.zip"
+  export ENV_NAME="$(task_env "$target")" ENV_ARGS="$(task_envargs "$target")"
+  export EXP_NAME="${target}_retrain"
+  for method in h5 h5_channel_merge; do
+    export RUN_NAME="${target}_${method}_s${SEED}"
+    export ALGO_ARGS="--algorithm.reward_export_npz=$models/$method.npz"
+    sbatch --dependency="afterok:${job%%;*}" --gres="gpu:$(task_gpu "$target"):1" \
+      -t 16:00:00 scripts/slurm/retrain_job.sh
+  done
+)
+```
+
+For Ball Balancing or Pizza, change `task` and keep `target=$task`. For transfer, keep `task=pusht` and set
+`target=pusht_viperx`. To reuse a completed source run without submitting another training job, follow the
+[standalone retraining example](h5.md#reproduce-a-paired-pusht-run) with the existing source directory.
+The two PPO runs use the same seed. Compare their `final_eval/latest/summary.json` files under
+`experiments/runs/<project>/<target>_retrain/<run_name>_ppo_retraining/`.
+
+**Use an existing checkpoint locally**
+
+Keep `latest.model.zip` and the selected export from the same training run together. Copy the NPZ explicitly
+when moving between machines. The checkpoint download helper only fetches the checkpoint.
+Run from `experiments/` and set `WANDB_ENTITY` first. Change `method` to `h5_channel_merge` for the single network.
+
+```bash
+models="$PWD/runs/spirl_h5/pusht_source/spirl_s0/models"
+method=h5
+python experiment.py --algorithm.name=spirl.flax_full_jit \
+  --algorithm.retraining=True --algorithm.retraining_curriculum=False \
+  --algorithm.reward_export_npz="$models/$method.npz" \
+  --algorithm.init_eta=5 --algorithm.total_timesteps=400e6 \
+  --environment.name=pusht_mjx --environment.impl=warp --environment.nr_envs=4096 --environment.seed=0 \
+  --runner.mode=test --runner.load_model="$models/latest.model.zip" \
+  --runner.wandb_entity="${WANDB_ENTITY:?Set WANDB_ENTITY first}" --runner.project_name=spirl_h5 \
+  --runner.exp_name=pusht_local --runner.run_name="pusht_${method}_s0"
+```
+
+For the original fixed SPIRL reward, omit `--algorithm.reward_export_npz` and use a distinct run name.
+Frozen exports require `CURRICULUM=0` and matching input indices, quaternion convention and entropy coefficient.
+Keep the source demonstration file accessible because SPIRL reads its shape when loading the checkpoint.
 
 ### PPO baseline (`ppo_best.flax_full_jit`)
 
@@ -262,7 +344,7 @@ Shared variables (`scripts/slurm/common.sh`): `CONDA_ENV` (default `trirl_warp36
 ```bash
 # TRIRL-SPR on ball balancing, seed 0
 ENV_NAME=balance_fr3_mjx SEED=0 RUN_NAME=balance_spr_s0 PROJECT=balance EXP_NAME=spr \
-ALGO_ARGS="--algorithm.data_path=../trirl_dataset/rl_expert/balance_fr3_varied_300.npz --algorithm.reward_type=byol-embodiment-free ..." \
+ALGO_ARGS="--algorithm.data_path=../trirl_dataset/rl_expert/balance_fr3_varied30s_300_hist.npz --algorithm.reward_type=byol-embodiment-free" \
 sbatch -t 24:00:00 scripts/slurm/train_job.sh
 
 # any script on a GPU
