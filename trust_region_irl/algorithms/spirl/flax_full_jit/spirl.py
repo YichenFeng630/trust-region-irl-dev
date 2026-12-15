@@ -15,6 +15,7 @@ import orbax.checkpoint
 import optax
 import wandb
 from trust_region_irl.hidden_metrics import hidden
+from trust_region_irl.algorithms.spirl.flax_full_jit import h5
 import re
 from flax.core import unfreeze
 import flax.serialization
@@ -25,7 +26,6 @@ from trust_region_irl.algorithms.spirl.flax_full_jit.general_properties import G
 from trust_region_irl.algorithms.spirl.flax_full_jit.policy import get_policy
 from trust_region_irl.algorithms.spirl.flax_full_jit.critic import get_critic
 from trust_region_irl.algorithms.spirl.flax_full_jit.discriminator import get_discriminator
-from trust_region_irl.algorithms.spirl.flax_full_jit.reward_probe import build_probe, ProbeWriter
 from trust_region_irl.algorithms.spirl.flax_full_jit.data_utils import prepare_expert_data, expert_data_spec, agent_windows, expert_windows
 
 rlx_logger = logging.getLogger("rl_x")
@@ -103,6 +103,16 @@ class SPIRL:
         self.gp_alpha = config.algorithm.gp_alpha
         self.beta = 1/config.algorithm.entropy_coef
         self.reward_type = config.algorithm.reward_type
+        self.h5_export = "" if self.retraining else config.algorithm.get("h5_export", "")
+        self.h5_every = int(config.algorithm.get("h5_every", 10))
+        if self.h5_export:
+            n = int(self.nr_multi_learning_and_eval_save_iterations * self.nr_updates_per_multi_learning_iteration)
+            if self.nr_parallel_seeds != 1 or not self.save_model or not 1 <= self.h5_every <= n:
+                raise ValueError("H5 requires one seed, save_model and at least one sampled iteration")
+            self.h5_iterations = np.arange(self.h5_every, n + 1, self.h5_every)
+        if config.algorithm.get("reward_export_npz", ""):
+            if not self.retraining or config.algorithm.get("retraining_curriculum", False):
+                raise ValueError("reward_export_npz requires fixed-reward PPO retraining")
         self.num_data_samples = prepare_expert_data(self.data_path)["states"].shape[0]
 
         # BYOL Specific
@@ -157,6 +167,7 @@ class SPIRL:
         self.reward_probe_every = int(config.algorithm.get("reward_probe_every", 0))
         self.probe_writer = None
         if self.reward_probe_every > 0:
+            from .reward_probe import build_probe, ProbeWriter
             _data = prepare_expert_data(self.data_path)
             _probe_states, _probe_meta = build_probe(_data["states"], _data["absorbing"], self.os_shape[0])
             self.probe_states = jnp.asarray(_probe_states)
@@ -408,12 +419,12 @@ class SPIRL:
             def multi_learning_and_eval_save_iteration(multi_learning_and_eval_save_iteration_carry, multi_learning_iteration_step):
                 policy_state, critic_state, discriminator_state, corrected_reward_state, \
                 (expert_states, expert_actions, expert_next_states, expert_absorbing, expert_features), \
-                env_state, key = multi_learning_and_eval_save_iteration_carry
+                env_state, key, export = multi_learning_and_eval_save_iteration_carry
 
                 def learning_iteration(learning_iteration_carry, learning_iteration_step):
                     policy_state, critic_state, discriminator_state, corrected_reward_state, \
                     (expert_states, expert_actions, expert_next_states, expert_absorbing, expert_features), \
-                    env_state, key = learning_iteration_carry
+                    env_state, key, export = learning_iteration_carry
 
                     # Success-threshold curriculum: pick the threshold from the env steps done before this rollout
                     if self.curriculum_success:
@@ -902,16 +913,22 @@ class SPIRL:
                         jax.debug.callback(lambda it, a, b, c: self.probe_writer.write("train", int(it), int(it) * self.batch_size, corrected=a, disc=b, ppo=c),
                                            combined_learning_iteration_step, _r_corr, _r_disc, _r_ppo)
 
-                    return (policy_state, critic_state, discriminator_state, corrected_reward_state, (expert_states, expert_actions, expert_next_states, expert_absorbing, expert_features), env_state, key), corrected_reward_state.params['params']['theta']  # the reward theta the policy uses (retraining / curriculum)
+                    if self.h5_export:
+                        export = jax.lax.cond(
+                            combined_learning_iteration_step % self.h5_every == 0,
+                            lambda carry: h5.update(carry, discriminator_state.params["params"], self.beta),
+                            lambda carry: carry, export)
+
+                    return (policy_state, critic_state, discriminator_state, corrected_reward_state, (expert_states, expert_actions, expert_next_states, expert_absorbing, expert_features), env_state, key, export), corrected_reward_state.params['params']['theta']  # the reward theta the policy uses (retraining / curriculum)
 
                 key, subkey = jax.random.split(key)
                 learning_iteration_carry, inner_thetas = jax.lax.scan(learning_iteration, (policy_state, critic_state, discriminator_state, corrected_reward_state,
                                                                                 (expert_states, expert_actions, expert_next_states, expert_absorbing, expert_features),
-                                                                                env_state, subkey), jnp.arange(self.nr_updates_per_multi_learning_iteration))
+                                                                                env_state, subkey, export), jnp.arange(self.nr_updates_per_multi_learning_iteration))
 
                 policy_state, critic_state, discriminator_state, corrected_reward_state, \
                 (expert_states, expert_actions, expert_next_states, expert_absorbing, expert_features), \
-                env_state, key = learning_iteration_carry
+                env_state, key, export = learning_iteration_carry
 
 
                 # Evaluating
@@ -996,22 +1013,27 @@ class SPIRL:
                                        corrected_reward_state, eval_return_for_save, multi_learning_iteration_step)
                     jax.debug.callback(self.save_thetas, inner_thetas, multi_learning_iteration_step)
 
-                return (policy_state, critic_state, discriminator_state, corrected_reward_state, (expert_states, expert_actions, expert_next_states, expert_absorbing, expert_features), env_state, key), inner_thetas
+                return (policy_state, critic_state, discriminator_state, corrected_reward_state, (expert_states, expert_actions, expert_next_states, expert_absorbing, expert_features), env_state, key, export), inner_thetas
 
 
-            _, all_thetas =  jax.lax.scan(multi_learning_and_eval_save_iteration, (policy_state, critic_state, discriminator_state, corrected_reward_state,
+            export = (h5.init(discriminator_state.params["params"], self.h5_export, len(self.h5_iterations))
+                      if self.h5_export else None)
+            final_carry, all_thetas = jax.lax.scan(multi_learning_and_eval_save_iteration, (policy_state, critic_state, discriminator_state, corrected_reward_state,
                                                                   (expert_states, expert_actions, expert_next_states, expert_absorbing, expert_features),
-                                                                  env_state, key), jnp.arange(self.nr_multi_learning_and_eval_save_iterations))
+                                                                  env_state, key, export), jnp.arange(self.nr_multi_learning_and_eval_save_iterations))
 
             # Make the jitted function return the data
-            return all_thetas
+            return all_thetas, final_carry[-1]
 
         self.key, subkey = jax.random.split(self.key)
         seed_keys = jax.random.split(subkey, self.nr_parallel_seeds)
         train_function = jax.jit(jax.vmap(jitable_train_function))
         self.last_time = [time.time() for _ in range(self.nr_parallel_seeds)]
         self.start_time = deepcopy(self.last_time)
-        all_thetas = jax.block_until_ready(train_function(seed_keys, jnp.arange(self.nr_parallel_seeds)))
+        all_thetas, export = jax.block_until_ready(train_function(seed_keys, jnp.arange(self.nr_parallel_seeds)))
+        if self.h5_export:
+            h5.save(self.save_path, jax.tree.map(lambda x: x[0], export), self.h5_iterations,
+                    self.discriminator, all_thetas.shape[-1], self.entropy_coef)
         rlx_logger.info(f"Average time: {max([time.time() - t for t in self.start_time]):.2f} s")
 
         all_thetas = np.asarray(all_thetas)
@@ -1095,6 +1117,9 @@ class SPIRL:
 
         loaded_algorithm_config = json.load(open(f"{checkpoint_dir}/config_algorithm.json", "r"))
         for key, value in loaded_algorithm_config.items():
+            # Exporting is a property of the source run, never of evaluation or a new PPO run.
+            if key in ("h5_export", "reward_export_npz"):
+                continue
             if f"algorithm.{key}" not in explicitly_set_algorithm_params and key in config.algorithm:
                 config.algorithm[key] = value
         model = SPIRL(config, train_env, eval_env, run_path, writer)
@@ -1142,6 +1167,15 @@ class SPIRL:
         discriminator = self.discriminator
         entropy_coef = self.entropy_coef
         base_params = self.corrected_reward_state.params
+
+        path = self.config.algorithm.get("reward_export_npz", "")
+        if path:
+            frozen = h5.load(path, discriminator, base_params, entropy_coef)
+
+            def exported_reward(theta, state, action, next_state, absorbing, log_prob=None):
+                return frozen(state, action)
+
+            return jax.vmap(exported_reward, in_axes=(None, 0, 0, 0, 0, None))
 
         def reward_function(theta, state, action, next_state, absorbing, log_prob=None):
             params = {
@@ -1201,8 +1235,7 @@ class SPIRL:
                 "|param|value|\n|-|-|\n%s" % ("\n".join([f"|{key}|{value}|" for key, value in all_config_items])),
             )
 
-        # Retraining is the KL trust-region PPO on the checkpoint's corrected reward: its fixed theta (ppo_retraining), or with
-        # retraining_curriculum the training's thetas in order (ppo_retraining_curriculum); the encoder is the checkpoint's in both
+        # Fixed PPO can use a frozen H5 export. The theta curriculum always uses the checkpoint encoder.
         retraining_class = PPO_RETRAINING_CURRICULUM if self.config.algorithm.get("retraining_curriculum", False) else PPO_RETRAINING
         rlx_logger.info(f"Retraining with {retraining_class.__name__}")
         model = retraining_class(self.config, self.train_env, self.eval_env, run_path, writer, self.make_reward_function_fc())

@@ -16,6 +16,7 @@ transferred. The paper's own setup is kept at the `icml26` tag.
   model and IK; optional dynamics changes (ball mass, IK gains) for transfer tests.
 
 **Learning**
+- [H5 and H5-channel merge](docs/h5.md) — export frozen SPIRL rewards and retrain PPO on the same task or another robot.
 - `spirl` (SPIRL: TRIRL with self-predictive representations; the paper's method): TRIRL with a PPO learner whose reward is
   linear in features from a self-predictive (SPR / BYOL, multi-step) encoder. `trirl_ppo_spr` is the same code under its old
   name, kept to load earlier checkpoints.

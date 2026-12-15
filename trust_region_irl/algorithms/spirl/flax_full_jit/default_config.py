@@ -65,4 +65,8 @@ def get_config(algorithm_name):
     config.thetas_path = ""             # the thetas file; "" = theta_matrix.npy next to runner.load_model
     config.curriculum_irl_nr_envs = 0   # nr_envs of the training run (its gradient steps per theta); 0 = the retraining's nr_envs
 
+    # Optional frozen reward exports. Both use the same SPIRL training run.
+    config.h5_export = ""  # "", "h5", "channel", or "both"
+    config.h5_every = 10
+    config.reward_export_npz = ""  # fixed-reward PPO only
     return config
